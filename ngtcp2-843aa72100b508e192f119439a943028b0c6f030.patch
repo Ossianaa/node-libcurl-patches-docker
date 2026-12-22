@@ -1,8 +1,8 @@
 diff --git a/lib/includes/ngtcp2/ngtcp2.h b/lib/includes/ngtcp2/ngtcp2.h
-index 9bc9a7b..ad72dc1 100644
+index 9bc9a7b..70d56c7 100644
 --- a/lib/includes/ngtcp2/ngtcp2.h
 +++ b/lib/includes/ngtcp2/ngtcp2.h
-@@ -4201,6 +4201,111 @@ NGTCP2_EXTERN int ngtcp2_conn_client_new_versioned(
+@@ -4201,6 +4201,157 @@ NGTCP2_EXTERN int ngtcp2_conn_client_new_versioned(
    int transport_params_version, const ngtcp2_transport_params *params,
    const ngtcp2_mem *mem, void *user_data);
  
@@ -111,14 +111,132 @@ index 9bc9a7b..ad72dc1 100644
 +NGTCP2_EXTERN int ngtcp2_conn_set_local_transport_params_custom(
 +    ngtcp2_conn *conn, const ngtcp2_tp_entry *entries, size_t nentries);
 +
++/**
++ * @function
++ *
++ * `ngtcp2_conn_set_fp_initial_dgram_size` sets the padding target
++ * size of client Initial datagrams to |dgram_size| bytes.  For
++ * example, Chrome pads Initial datagrams to 1250 bytes.
++ *
++ * If |dgram_size| is 0, the default padding behavior is restored.
++ * Padding of Handshake and 1-RTT packets is not affected.
++ *
++ * This function returns 0 if it succeeds, or one of the following
++ * negative error codes:
++ *
++ * :macro:`NGTCP2_ERR_INVALID_ARGUMENT`
++ *     |dgram_size| is not 0 and is less than
++ *     :macro:`NGTCP2_MAX_UDP_PAYLOAD_SIZE` or greater than 65535.
++ */
++NGTCP2_EXTERN int ngtcp2_conn_set_fp_initial_dgram_size(
++    ngtcp2_conn *conn, size_t dgram_size);
++
++/**
++ * @function
++ *
++ * `ngtcp2_conn_set_fp_shared_pkt_num_space` enables or disables
++ * sharing one monotonically increasing packet number sequence across
++ * Initial, Handshake, and Application packet number spaces.  If
++ * |shared| is nonzero, the feature is enabled.  Otherwise, it is
++ * disabled.
++ *
++ * This function returns 0 if it succeeds.
++ */
++NGTCP2_EXTERN int ngtcp2_conn_set_fp_shared_pkt_num_space(ngtcp2_conn *conn,
++                                                          int shared);
++
++/**
++ * @function
++ *
++ * `ngtcp2_conn_set_fp_initial_ping` enables or disables forcing a
++ * PING frame in the first flight of Initial packets.  If |enabled|
++ * is nonzero, the feature is enabled.  Otherwise, it is disabled.
++ *
++ * This function returns 0 if it succeeds.
++ */
++NGTCP2_EXTERN int ngtcp2_conn_set_fp_initial_ping(ngtcp2_conn *conn,
++                                                  int enabled);
++
  /**
   * @function
   *
 diff --git a/lib/ngtcp2_conn.c b/lib/ngtcp2_conn.c
-index 12cca44..e741aa1 100644
+index 12cca44..bacefd4 100644
 --- a/lib/ngtcp2_conn.c
 +++ b/lib/ngtcp2_conn.c
-@@ -1820,6 +1820,14 @@ void ngtcp2_conn_del(ngtcp2_conn *conn) {
+@@ -1172,6 +1172,45 @@ static void conn_update_skip_pkt(ngtcp2_conn *conn, ngtcp2_pktns *pktns) {
+                    "next skip pkn=", pktns->tx.skip_pkt.next_pkt_num);
+ }
+ 
++/*
++ * conn_fp_sync_shared_pkt_num advances |pktns->tx.last_pkt_num| to
++ * the last packet number allocated from the shared packet number
++ * sequence if the shared packet number space feature is enabled.
++ */
++static void conn_fp_sync_shared_pkt_num(ngtcp2_conn *conn,
++                                        ngtcp2_pktns *pktns) {
++  if (!(conn->flags & NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE)) {
++    return;
++  }
++
++  if (pktns->tx.last_pkt_num >= conn->fp_shared_last_pkt_num) {
++    return;
++  }
++
++  pktns->tx.last_pkt_num = conn->fp_shared_last_pkt_num;
++
++  if (pktns == &conn->pktns &&
++      pktns->tx.skip_pkt.next_pkt_num != INT64_MAX &&
++      pktns->tx.skip_pkt.next_pkt_num <= pktns->tx.last_pkt_num) {
++    conn_update_skip_pkt(conn, pktns);
++  }
++}
++
++/*
++ * conn_fp_update_shared_pkt_num updates the shared packet number
++ * sequence after |pktns->tx.last_pkt_num| is incremented.
++ */
++static void conn_fp_update_shared_pkt_num(ngtcp2_conn *conn,
++                                          ngtcp2_pktns *pktns) {
++  if (!(conn->flags & NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE)) {
++    return;
++  }
++
++  if (conn->fp_shared_last_pkt_num < pktns->tx.last_pkt_num) {
++    conn->fp_shared_last_pkt_num = pktns->tx.last_pkt_num;
++  }
++}
++
+ static int conn_handle_skip_pkt(ngtcp2_conn *conn, ngtcp2_pktns *pktns,
+                                 ngtcp2_tstamp ts) {
+   ngtcp2_rtb_entry *rtbent;
+@@ -1180,6 +1219,8 @@ static int conn_handle_skip_pkt(ngtcp2_conn *conn, ngtcp2_pktns *pktns,
+ 
+   assert(NGTCP2_PKTNS_ID_APPLICATION == pktns->id);
+ 
++  conn_fp_sync_shared_pkt_num(conn, pktns);
++
+   if (pktns->tx.last_pkt_num + 1 != pktns->tx.skip_pkt.next_pkt_num) {
+     return 0;
+   }
+@@ -1204,6 +1245,8 @@ static int conn_handle_skip_pkt(ngtcp2_conn *conn, ngtcp2_pktns *pktns,
+ 
+   ++pktns->tx.last_pkt_num;
+ 
++  conn_fp_update_shared_pkt_num(conn, pktns);
++
+   conn_update_skip_pkt(conn, pktns);
+ 
+   return 0;
+@@ -1598,6 +1641,7 @@ static int conn_new(ngtcp2_conn **pconn, const ngtcp2_cid *dcid,
+   (*pconn)->tx.last_blocked_offset = UINT64_MAX;
+   (*pconn)->rx.preferred_addr.pkt_num = -1;
+   (*pconn)->early.discard_started_ts = UINT64_MAX;
++  (*pconn)->fp_shared_last_pkt_num = (int64_t)settings->initial_pkt_num - 1;
+ 
+   conn_reset_ecn_validation_state(*pconn);
+ 
+@@ -1820,6 +1864,14 @@ void ngtcp2_conn_del(ngtcp2_conn *conn) {
    pktns_free(&conn->pktns, conn->mem);
    pktns_del(conn->hs_pktns, conn->mem);
    pktns_del(conn->in_pktns, conn->mem);
@@ -133,7 +251,244 @@ index 12cca44..e741aa1 100644
  
    ngtcp2_pmtud_del(conn->pmtud);
    ngtcp2_pv_del(conn->pv);
-@@ -12004,6 +12012,94 @@ ngtcp2_conn_get_local_transport_params2(const ngtcp2_conn *conn) {
+@@ -2475,8 +2527,9 @@ conn_crumble_initial_crypto(ngtcp2_conn *conn, ngtcp2_frame_chain **pfrc,
+                              ngtcp2_put_uvarintlen(data[i].len);
+   }
+ 
+-  datacnt = ngtcp2_pkt_append_ping_and_padding(data, datacnt, &conn->pcg,
+-                                               total_crypto_overhead);
++  datacnt = ngtcp2_pkt_append_ping_and_padding2(
++    data, datacnt, &conn->pcg, total_crypto_overhead,
++    (conn->flags & NGTCP2_CONN_FLAG_FP_INITIAL_PING) != 0);
+ 
+   ngtcp2_pkt_permutate_vec(data, datacnt, offsets, &conn->pcg);
+ 
+@@ -2492,6 +2545,33 @@ static size_t conn_dgram_padding(const ngtcp2_conn *conn, ngtcp2_ppe *ppe) {
+   return ngtcp2_ppe_dgram_padding(ppe);
+ }
+ 
++/*
++ * conn_fp_initial_dgram_size returns the configured target size of
++ * client Initial datagrams, or 0 if the default is used.
++ */
++static size_t conn_fp_initial_dgram_size(const ngtcp2_conn *conn) {
++  if (conn->server || conn->fp_initial_dgram_size == 0) {
++    return 0;
++  }
++
++  return conn->fp_initial_dgram_size;
++}
++
++/*
++ * conn_dgram_padding_type returns the number of padding bytes needed
++ * to pad the current packet of |type| to the datagram size target.
++ */
++static size_t conn_dgram_padding_type(const ngtcp2_conn *conn,
++                                      ngtcp2_ppe *ppe, uint8_t type) {
++  size_t n = conn_fp_initial_dgram_size(conn);
++
++  if (type == NGTCP2_PKT_INITIAL && n) {
++    return ngtcp2_ppe_dgram_padding_size(ppe, n);
++  }
++
++  return conn_dgram_padding(conn, ppe);
++}
++
+ static size_t conn_min_pktlen(const ngtcp2_conn *conn);
+ 
+ /*
+@@ -2535,6 +2615,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+   int min_padded = 0;
+   int padded = 0;
+   int hd_logged = 0;
++  int fp_ping_written = 0;
+   uint64_t crypto_offset;
+   ngtcp2_ssize num_reclaimed;
+   uint32_t version;
+@@ -2576,6 +2657,8 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+   cc.encrypt = conn->callbacks.encrypt;
+   cc.hp_mask = conn->callbacks.hp_mask;
+ 
++  conn_fp_sync_shared_pkt_num(conn, pktns);
++
+   ngtcp2_pkt_hd_init(
+     &hd, conn_pkt_flags_long(conn), type, &conn->dcid.current.cid, &conn->oscid,
+     pktns->tx.last_pkt_num + 1, pktns_select_pkt_numlen(pktns), version);
+@@ -2650,6 +2733,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+           if (data[i].base == NULL) {
+             if (data[i].len == 0) {
+               lfr.ping.type = NGTCP2_FRAME_PING;
++              fp_ping_written = 1;
+             } else {
+               lfr.padding = (ngtcp2_padding){
+                 .type = NGTCP2_FRAME_PADDING,
+@@ -2673,6 +2757,12 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+ 
+         conn->frame_counts.crypto += (size_t)datacnt;
+       } else {
++        if (type == NGTCP2_PKT_INITIAL &&
++            (conn->flags & NGTCP2_CONN_FLAG_FP_INITIAL_PING) && left > 1) {
++          /* Reserve one byte for the PING frame added below. */
++          left -= 1;
++        }
++
+         left = ngtcp2_pkt_crypto_max_datalen(crypto_offset, left, left);
+         if (left == (size_t)-1) {
+           break;
+@@ -2783,6 +2873,18 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+     return 0;
+   }
+ 
++  if (!fp_ping_written && type == NGTCP2_PKT_INITIAL &&
++      (conn->flags & NGTCP2_CONN_FLAG_FP_INITIAL_PING)) {
++    lfr.ping.type = NGTCP2_FRAME_PING;
++
++    rv = conn_ppe_write_frame_hd_log(conn, &ppe, &hd_logged, &hd, &lfr);
++    if (rv == 0) {
++      fp_ping_written = 1;
++      pkt_empty = 0;
++      rtb_entry_flags |= NGTCP2_RTB_ENTRY_FLAG_ACK_ELICITING;
++    }
++  }
++
+   /* If we cannot write another packet, then we need to add padding to
+      Initial here. */
+   if (conn_should_pad_pkt(
+@@ -2790,7 +2892,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+         (rtb_entry_flags & NGTCP2_RTB_ENTRY_FLAG_ACK_ELICITING) != 0,
+         require_padding)) {
+     lfr.padding.type = NGTCP2_FRAME_PADDING;
+-    lfr.padding.len = conn_dgram_padding(conn, &ppe);
++    lfr.padding.len = conn_dgram_padding_type(conn, &ppe, type);
+   } else if (pkt_empty) {
+     return 0;
+   } else {
+@@ -2864,6 +2966,8 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+ 
+   ++pktns->tx.last_pkt_num;
+ 
++  conn_fp_update_shared_pkt_num(conn, pktns);
++
+   return spktlen;
+ }
+ 
+@@ -3694,6 +3798,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+         nfrc->fr.max_data.max_data;
+     }
+ 
++    conn_fp_sync_shared_pkt_num(conn, pktns);
++
+     rv = conn_handle_skip_pkt(conn, pktns, ts);
+     if (rv != 0) {
+       return rv;
+@@ -4618,6 +4724,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+ 
+   ++pktns->tx.last_pkt_num;
+ 
++  conn_fp_update_shared_pkt_num(conn, pktns);
++
+   return nwrite;
+ }
+ 
+@@ -4687,6 +4795,8 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
+   cc.encrypt = conn->callbacks.encrypt;
+   cc.hp_mask = conn->callbacks.hp_mask;
+ 
++  conn_fp_sync_shared_pkt_num(conn, pktns);
++
+   ngtcp2_pkt_hd_init(&hd, hd_flags, type, dcid, scid,
+                      pktns->tx.last_pkt_num + 1, pktns_select_pkt_numlen(pktns),
+                      version);
+@@ -4712,13 +4822,13 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
+   if (flags & NGTCP2_WRITE_PKT_FLAG_REQUIRE_PADDING_FULL) {
+     lfr.padding.len = ngtcp2_ppe_dgram_padding_size(&ppe, destlen);
+   } else if (flags & NGTCP2_WRITE_PKT_FLAG_REQUIRE_PADDING) {
+-    lfr.padding.len = conn_dgram_padding(conn, &ppe);
++    lfr.padding.len = conn_dgram_padding_type(conn, &ppe, type);
+   } else {
+     switch (fr->hd.type) {
+     case NGTCP2_FRAME_PATH_CHALLENGE:
+     case NGTCP2_FRAME_PATH_RESPONSE:
+       if (!conn->server || destlen >= NGTCP2_MAX_UDP_PAYLOAD_SIZE) {
+-        lfr.padding.len = conn_dgram_padding(conn, &ppe);
++        lfr.padding.len = conn_dgram_padding_type(conn, &ppe, type);
+       } else {
+         lfr.padding.len = 0;
+       }
+@@ -4831,6 +4941,8 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
+ 
+   ++pktns->tx.last_pkt_num;
+ 
++  conn_fp_update_shared_pkt_num(conn, pktns);
++
+   return nwrite;
+ }
+ 
+@@ -4986,6 +5098,8 @@ static int conn_start_pmtud(ngtcp2_conn *conn) {
+     (size_t)ngtcp2_min(conn->remote.transport_params->max_udp_payload_size,
+                        (uint64_t)conn->local.settings.max_tx_udp_payload_size);
+ 
++  conn_fp_sync_shared_pkt_num(conn, &conn->pktns);
++
+   rv =
+     ngtcp2_pmtud_new(&conn->pmtud, conn->dcid.current.max_udp_payload_size,
+                      hard_max_udp_payload_size, conn->pktns.tx.last_pkt_num + 1,
+@@ -5151,7 +5265,19 @@ static size_t conn_shape_udp_payload(const ngtcp2_conn *conn,
+     return payloadlen;
+   }
+ 
+-  return ngtcp2_min(payloadlen, dcid->max_udp_payload_size);
++  {
++    size_t max_udp_payload_size = dcid->max_udp_payload_size;
++    size_t fp_initial_dgram_size = conn_fp_initial_dgram_size(conn);
++
++    /* Allow the configured client Initial datagram size even before
++       the path maximum UDP payload size is increased. */
++    if (fp_initial_dgram_size && conn->in_pktns &&
++        max_udp_payload_size < fp_initial_dgram_size) {
++      max_udp_payload_size = fp_initial_dgram_size;
++    }
++
++    return ngtcp2_min(payloadlen, max_udp_payload_size);
++  }
+ }
+ 
+ static void conn_reset_congestion_state(ngtcp2_conn *conn, ngtcp2_tstamp ts);
+@@ -6112,9 +6238,12 @@ static void conn_reset_congestion_state(ngtcp2_conn *conn, ngtcp2_tstamp ts) {
+   }
+ 
+   if (conn->hs_pktns) {
++    conn_fp_sync_shared_pkt_num(conn, conn->hs_pktns);
+     ngtcp2_rtb_reset_cc_state(&conn->hs_pktns->rtb,
+                               conn->hs_pktns->tx.last_pkt_num + 1);
+   }
++
++  conn_fp_sync_shared_pkt_num(conn, &conn->pktns);
+   ngtcp2_rtb_reset_cc_state(&conn->pktns.rtb, conn->pktns.tx.last_pkt_num + 1);
+   ngtcp2_rst_reset(&conn->rst);
+ 
+@@ -8815,6 +8944,8 @@ static void conn_rotate_keys(ngtcp2_conn *conn, int64_t pkt_num,
+   assert(!conn->crypto.key_update.old_rx_ckm);
+   assert(!(conn->flags & NGTCP2_CONN_FLAG_PPE_PENDING));
+ 
++  conn_fp_sync_shared_pkt_num(conn, pktns);
++
+   conn->crypto.key_update.old_rx_ckm = pktns->crypto.rx.ckm;
+ 
+   pktns->crypto.rx.ckm = conn->crypto.key_update.new_rx_ckm;
+@@ -10485,6 +10616,11 @@ static int conn_check_pkt_num_exhausted(const ngtcp2_conn *conn) {
+   const ngtcp2_pktns *in_pktns = conn->in_pktns;
+   const ngtcp2_pktns *hs_pktns = conn->hs_pktns;
+ 
++  if ((conn->flags & NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE) &&
++      conn->fp_shared_last_pkt_num >= NGTCP2_MAX_PKT_NUM) {
++    return 1;
++  }
++
+   return (in_pktns && in_pktns->tx.last_pkt_num == NGTCP2_MAX_PKT_NUM) ||
+          (hs_pktns && hs_pktns->tx.last_pkt_num == NGTCP2_MAX_PKT_NUM) ||
+          conn->pktns.tx.last_pkt_num == NGTCP2_MAX_PKT_NUM;
+@@ -12004,6 +12140,94 @@ ngtcp2_conn_get_local_transport_params2(const ngtcp2_conn *conn) {
    return &conn->local.transport_params;
  }
  
@@ -228,7 +583,7 @@ index 12cca44..e741aa1 100644
  ngtcp2_ssize ngtcp2_conn_encode_local_transport_params(ngtcp2_conn *conn,
                                                         uint8_t *dest,
                                                         size_t destlen) {
-@@ -12013,10 +12109,158 @@ ngtcp2_ssize ngtcp2_conn_encode_local_transport_params(ngtcp2_conn *conn,
+@@ -12013,10 +12237,190 @@ ngtcp2_ssize ngtcp2_conn_encode_local_transport_params(ngtcp2_conn *conn,
  ngtcp2_ssize ngtcp2_conn_encode_local_transport_params2(const ngtcp2_conn *conn,
                                                          uint8_t *dest,
                                                          size_t destlen) {
@@ -384,14 +739,60 @@ index 12cca44..e741aa1 100644
 +  return 0;
 +}
 +
++int ngtcp2_conn_set_fp_initial_dgram_size(ngtcp2_conn *conn,
++                                          size_t dgram_size) {
++  if (dgram_size != 0 &&
++      (dgram_size < NGTCP2_MAX_UDP_PAYLOAD_SIZE || dgram_size > 65535)) {
++    return NGTCP2_ERR_INVALID_ARGUMENT;
++  }
++
++  conn->fp_initial_dgram_size = dgram_size;
++
++  return 0;
++}
++
++int ngtcp2_conn_set_fp_shared_pkt_num_space(ngtcp2_conn *conn, int shared) {
++  if (shared) {
++    conn->flags |= NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE;
++  } else {
++    conn->flags &= (uint32_t)~NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE;
++  }
++
++  return 0;
++}
++
++int ngtcp2_conn_set_fp_initial_ping(ngtcp2_conn *conn, int enabled) {
++  if (enabled) {
++    conn->flags |= NGTCP2_CONN_FLAG_FP_INITIAL_PING;
++  } else {
++    conn->flags &= (uint32_t)~NGTCP2_CONN_FLAG_FP_INITIAL_PING;
++  }
++
++  return 0;
++}
++
  int ngtcp2_conn_open_bidi_stream(ngtcp2_conn *conn, int64_t *pstream_id,
                                   void *stream_user_data) {
    int rv;
 diff --git a/lib/ngtcp2_conn.h b/lib/ngtcp2_conn.h
-index 18af117..35532cf 100644
+index 18af117..9741d54 100644
 --- a/lib/ngtcp2_conn.h
 +++ b/lib/ngtcp2_conn.h
-@@ -326,6 +326,12 @@ struct ngtcp2_conn {
+@@ -193,6 +193,13 @@ void ngtcp2_path_challenge_entry_init(ngtcp2_path_challenge_entry *pcent,
+    Initial CRYPTO frame into pieces as a countermeasure against Deep
+    Packet Inspection. */
+ #define NGTCP2_CONN_FLAG_CRUMBLE_INITIAL_CRYPTO 0x40000U
++/* NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE, if set, the local endpoint
++   allocates packet numbers from one shared monotonic sequence across
++   Initial, Handshake, and Application packet number spaces. */
++#define NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE 0x80000U
++/* NGTCP2_CONN_FLAG_FP_INITIAL_PING, if set, an Initial packet in the
++   first flight contains at least one PING frame. */
++#define NGTCP2_CONN_FLAG_FP_INITIAL_PING 0x100000U
+ 
+ typedef struct ngtcp2_pktns {
+   struct {
+@@ -326,6 +333,19 @@ struct ngtcp2_conn {
    ngtcp2_objalloc strm_objalloc;
    ngtcp2_conn_state state;
    ngtcp2_callbacks callbacks;
@@ -401,6 +802,13 @@ index 18af117..35532cf 100644
 +     connection. */
 +  ngtcp2_tp_entry *custom_tp;
 +  size_t custom_tp_len;
++  /* fp_initial_dgram_size is the target size of client Initial
++     datagrams.  If it is 0, the default padding size is used. */
++  size_t fp_initial_dgram_size;
++  /* fp_shared_last_pkt_num is the last packet number allocated from
++     the shared packet number sequence when
++     NGTCP2_CONN_FLAG_FP_SHARED_PKT_NUM_SPACE is set. */
++  int64_t fp_shared_last_pkt_num;
    /* rcid is a connection ID present in Initial or 0-RTT packet from
       client as destination connection ID.  Server uses this field to
       check that duplicated Initial or 0-RTT packet are indeed sent to
@@ -468,3 +876,79 @@ index ea98c9e..6eb0111 100644
      unsigned long long int: ngtcp2_min_unsigned_long_long_int,                 \
      unsigned long int: ngtcp2_min_unsigned_long_int,                           \
      unsigned int: ngtcp2_min_unsigned_int,                                     \
+diff --git a/lib/ngtcp2_pkt.c b/lib/ngtcp2_pkt.c
+index d146145..9c6315c 100644
+--- a/lib/ngtcp2_pkt.c
++++ b/lib/ngtcp2_pkt.c
+@@ -2794,11 +2794,12 @@ int ngtcp2_pkt_find_server_name(ngtcp2_vec *server_name, const ngtcp2_vec *v) {
+   }
+ }
+ 
+-size_t ngtcp2_pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
+-                                          ngtcp2_pcg32 *pcg, size_t n) {
++static size_t pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
++                                          ngtcp2_pcg32 *pcg, size_t n,
++                                          size_t max_datacnt) {
+   uint32_t k;
+ 
+-  for (; n && datacnt < NGTCP2_MAX_STREAM_DATACNT;) {
++  for (; n && datacnt < max_datacnt;) {
+     k = ngtcp2_pcg32_rand_n(pcg, (uint32_t)n + 1);
+     if (k == 0) {
+       /* PING */
+@@ -2823,6 +2824,34 @@ size_t ngtcp2_pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
+   return datacnt;
+ }
+ 
++size_t ngtcp2_pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
++                                          ngtcp2_pcg32 *pcg, size_t n) {
++  return pkt_append_ping_and_padding(data, datacnt, pcg, n,
++                                     NGTCP2_MAX_STREAM_DATACNT);
++}
++
++size_t ngtcp2_pkt_append_ping_and_padding2(ngtcp2_vec *data, size_t datacnt,
++                                           ngtcp2_pcg32 *pcg, size_t n,
++                                           int require_ping) {
++  if (!require_ping || n == 0 ||
++      datacnt >= NGTCP2_MAX_STREAM_DATACNT) {
++    return pkt_append_ping_and_padding(data, datacnt, pcg, n,
++                                       NGTCP2_MAX_STREAM_DATACNT);
++  }
++
++  /* Reserve one byte for a PING frame, and fill the rest with
++     randomly generated PING and PADDING frames. */
++  datacnt = pkt_append_ping_and_padding(
++    data, datacnt, pcg, n - 1, NGTCP2_MAX_STREAM_DATACNT - 1);
++
++  data[datacnt] = (ngtcp2_vec){
++    .base = NULL,
++    .len = 0,
++  };
++
++  return datacnt + 1;
++}
++
+ void ngtcp2_pkt_permutate_vec(ngtcp2_vec *data, size_t datacnt,
+                               uint64_t *offsets, ngtcp2_pcg32 *pcg) {
+   size_t i, j;
+diff --git a/lib/ngtcp2_pkt.h b/lib/ngtcp2_pkt.h
+index b6c818d..08e80aa 100644
+--- a/lib/ngtcp2_pkt.h
++++ b/lib/ngtcp2_pkt.h
+@@ -1302,6 +1302,16 @@ int ngtcp2_pkt_find_server_name(ngtcp2_vec *server_name, const ngtcp2_vec *v);
+ size_t ngtcp2_pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
+                                           ngtcp2_pcg32 *pcg, size_t n);
+ 
++/*
++ * ngtcp2_pkt_append_ping_and_padding2 is the same as
++ * ngtcp2_pkt_append_ping_and_padding, but if |require_ping| is
++ * nonzero, it guarantees that at least one PING frame is included in
++ * the appended frames while consuming at most |n| bytes in total.
++ */
++size_t ngtcp2_pkt_append_ping_and_padding2(ngtcp2_vec *data, size_t datacnt,
++                                           ngtcp2_pcg32 *pcg, size_t n,
++                                           int require_ping);
++
+ /*
+  * ngtcp2_pkt_permutate_vec permutates |data| and |offsets|, both have
+  * the |datacnt| elements.  |pcg| is a random number generator.
