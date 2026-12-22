@@ -4,7 +4,8 @@
  * Usage: test-fp <url> [options...]
  *
  * Options: curves=<list> perm=<perm> sigalgs=<list> fp-quic=<str>
- *          fp-settings=<str> fp-tp=<str> fp-tls=<str> ta=<hex|names>
+ *          fp-settings=<str> fp-tp=<str> fp-tls=<str> fp-h3=<str>
+ *          ta=<hex|names>
  *
  * Writes the response body (the fingerprint JSON from
  * https://fp.impersonate.pro/api/http3) to stdout.
@@ -62,6 +63,8 @@ int main(int argc, char **argv)
       curl_easy_setopt(e, CURLOPT_HTTP3_FP_TRANSPORT_PARAMS, argv[i] + 6);
     else if(!strncmp(argv[i], "fp-tls=", 7))
       curl_easy_setopt(e, CURLOPT_HTTP3_FP_TLS, argv[i] + 7);
+    else if(!strncmp(argv[i], "fp-h3=", 6))
+      curl_easy_setopt(e, CURLOPT_HTTP3_FP_H3, argv[i] + 6);
     else if(!strncmp(argv[i], "ta=", 3))
       curl_easy_setopt(e, CURLOPT_TRUST_ANCHORS, argv[i] + 3);
     else {

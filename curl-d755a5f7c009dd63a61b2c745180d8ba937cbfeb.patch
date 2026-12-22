@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 1b19c681d2..ae12c4c872 100644
+index 1b19c68..ae12c4c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -706,7 +706,7 @@ if(USE_QUICHE)
@@ -25,10 +25,10 @@ index 1b19c681d2..ae12c4c872 100644
    if(WIN32)
      option(USE_WIN32_LDAP "Use Windows LDAP implementation" ON)
 diff --git a/include/curl/curl.h b/include/curl/curl.h
-index bf71d82fb4..d7ba9fdaa1 100644
+index bf71d82..505d9cc 100644
 --- a/include/curl/curl.h
 +++ b/include/curl/curl.h
-@@ -2210,6 +2210,58 @@ typedef enum {
+@@ -2210,6 +2210,71 @@ typedef enum {
    /* set a specific client IP for HAProxy PROXY protocol header? */
    CURLOPT(CURLOPT_HAPROXY_CLIENT_IP, CURLOPTTYPE_STRINGPOINT, 323),
  
@@ -43,9 +43,14 @@ index bf71d82fb4..d7ba9fdaa1 100644
 +     GREASE sends a GREASE algorithm (0x?a?a, freshly generated) ahead of
 +     the list, as Chrome does, e.g. "GREASE,0x0904,0x0401". */
 +  CURLOPT(CURLOPT_TLS_VERIFY_SIGALGS, CURLOPTTYPE_STRINGPOINT, 330),
-+  /* HTTP/3 fingerprint profile: source connection ID length, e.g. "scid=0"
-+     (a zero-length client connection ID, as sent by recent Chrome).
-+     Default: 20. */
++  /* HTTP/3 fingerprint QUIC options, semicolon-separated key=value:
++     "scid=<0..20>" client source CID length (default 20),
++     "dcid=<8..20>" initial destination CID length (default 20; Chrome 8),
++     "dgram=<0|1200..65535>" Initial datagram padding size (default 1200;
++     Chrome 1250), "pn_space=shared|separate" shared packet number space
++     across Initial/Handshake/1-RTT (default separate), "ping=on|off"
++     force a PING frame in the Initial flight (default off).
++     Example: "dcid=8;scid=0;dgram=1250;pn_space=shared;ping=on". */
 +  CURLOPT(CURLOPT_HTTP3_FP_QUIC, CURLOPTTYPE_STRINGPOINT, 331),
 +  /* HTTP/3 SETTINGS frame entries, in wire order, e.g.
 +     "1:65536;6:262144;7:100;51:1;GREASE". The keyword GREASE inserts a
@@ -84,11 +89,19 @@ index bf71d82fb4..d7ba9fdaa1 100644
 +     Chrome starts at 1 and H3 fingerprint checkers report the value, so
 +     it is configurable here. */
 +  CURLOPT(CURLOPT_HTTP3_FP_INITIAL_PKT_NUM, CURLOPTTYPE_LONG, 338),
++  /* HTTP/3 control-stream/QPACK fingerprint options, semicolon-separated
++     key=value: "ctrl_grease=on|off" emit a GREASE frame on the control
++     stream after SETTINGS (default off), "qpack_streams=on|off" open and
++     bind QPACK encoder/decoder unidirectional streams eagerly (default
++     on; Chrome opens only the control stream), "priority=<value>" submit
++     an RFC 9218 PRIORITY_UPDATE for each request stream, e.g.
++     "priority=u=0, i" (default off). */
++  CURLOPT(CURLOPT_HTTP3_FP_H3, CURLOPTTYPE_STRINGPOINT, 339),
    CURLOPT_LASTENTRY /* the last unused */
  } CURLoption;
  
 diff --git a/lib/cf-h2-proxy.c b/lib/cf-h2-proxy.c
-index dbc895d263..a5058560f8 100644
+index dbc895d..a505856 100644
 --- a/lib/cf-h2-proxy.c
 +++ b/lib/cf-h2-proxy.c
 @@ -48,7 +48,7 @@
@@ -101,7 +114,7 @@ index dbc895d263..a5058560f8 100644
  #define PROXY_H2_NW_RECV_CHUNKS  (H2_TUNNEL_WINDOW_SIZE / PROXY_H2_CHUNK_SIZE)
  #define PROXY_H2_NW_SEND_CHUNKS   1
 diff --git a/lib/connect.c b/lib/connect.c
-index c7ba3e20e3..48b06e88a7 100644
+index c7ba3e2..48b06e8 100644
 --- a/lib/connect.c
 +++ b/lib/connect.c
 @@ -1215,12 +1215,20 @@ connect_sub_chain:
@@ -132,7 +145,7 @@ index c7ba3e20e3..48b06e88a7 100644
  
    if(ctx->state < CF_SETUP_CNNCT_HTTP_PROXY && cf->conn->bits.httpproxy) {
 diff --git a/lib/content_encoding.c b/lib/content_encoding.c
-index be7c075e94..9b3e41ee20 100644
+index be7c075..9b3e41e 100644
 --- a/lib/content_encoding.c
 +++ b/lib/content_encoding.c
 @@ -154,13 +154,11 @@ static CURLcode process_trailer(struct Curl_easy *data,
@@ -175,7 +188,7 @@ index be7c075e94..9b3e41ee20 100644
    /* Support for old zlib versions is compiled away and we are running with
       an old version, so return an error. */
 diff --git a/lib/dynhds.c b/lib/dynhds.c
-index 979b3e825b..7fa01b9842 100644
+index 979b3e8..7fa01b9 100644
 --- a/lib/dynhds.c
 +++ b/lib/dynhds.c
 @@ -134,6 +134,8 @@ void Curl_dynhds_set_opts(struct dynhds *dynhds, int opts)
@@ -188,7 +201,7 @@ index 979b3e825b..7fa01b9842 100644
  {
    DEBUGASSERT(dynhds);
 diff --git a/lib/dynhds.h b/lib/dynhds.h
-index 8a053480e9..52d98ee8af 100644
+index 8a05348..52d98ee 100644
 --- a/lib/dynhds.h
 +++ b/lib/dynhds.h
 @@ -53,7 +53,6 @@ struct dynhds {
@@ -208,10 +221,10 @@ index 8a053480e9..52d98ee8af 100644
   * Return the n-th header entry or NULL if it does not exist.
   */
 diff --git a/lib/easyoptions.c b/lib/easyoptions.c
-index e69c658b0c..86eec3370b 100644
+index e69c658..8b327c4 100644
 --- a/lib/easyoptions.c
 +++ b/lib/easyoptions.c
-@@ -133,6 +133,16 @@ struct curl_easyoption Curl_easyopts[] = {
+@@ -133,6 +133,17 @@ struct curl_easyoption Curl_easyopts[] = {
    {"HSTS_CTRL", CURLOPT_HSTS_CTRL, CURLOT_LONG, 0},
    {"HTTP09_ALLOWED", CURLOPT_HTTP09_ALLOWED, CURLOT_LONG, 0},
    {"HTTP200ALIASES", CURLOPT_HTTP200ALIASES, CURLOT_SLIST, 0},
@@ -220,6 +233,7 @@ index e69c658b0c..86eec3370b 100644
 +  {"HTTP2_STREAMS", CURLOPT_HTTP2_STREAMS, CURLOT_STRING, 0},
 +  {"HTTP2_WINDOW_UPDATE", CURLOPT_HTTP2_WINDOW_UPDATE, CURLOT_LONG, 0},
 +  {"HTTP2_STREAM_ID", CURLOPT_HTTP2_STREAM_ID, CURLOT_LONG, 0},
++  {"HTTP3_FP_H3", CURLOPT_HTTP3_FP_H3, CURLOT_STRING, 0},
 +  {"HTTP3_FP_INITIAL_PKT_NUM", CURLOPT_HTTP3_FP_INITIAL_PKT_NUM, CURLOT_LONG, 0},
 +  {"HTTP3_FP_QUIC", CURLOPT_HTTP3_FP_QUIC, CURLOT_STRING, 0},
 +  {"HTTP3_FP_SETTINGS", CURLOPT_HTTP3_FP_SETTINGS, CURLOT_STRING, 0},
@@ -228,7 +242,7 @@ index e69c658b0c..86eec3370b 100644
    {"HTTPAUTH", CURLOPT_HTTPAUTH, CURLOT_VALUES, 0},
    {"HTTPGET", CURLOPT_HTTPGET, CURLOT_LONG, 0},
    {"HTTPHEADER", CURLOPT_HTTPHEADER, CURLOT_SLIST, 0},
-@@ -340,8 +350,13 @@ struct curl_easyoption Curl_easyopts[] = {
+@@ -340,8 +351,13 @@ struct curl_easyoption Curl_easyopts[] = {
    {"TLSAUTH_PASSWORD", CURLOPT_TLSAUTH_PASSWORD, CURLOT_STRING, 0},
    {"TLSAUTH_TYPE", CURLOPT_TLSAUTH_TYPE, CURLOT_STRING, 0},
    {"TLSAUTH_USERNAME", CURLOPT_TLSAUTH_USERNAME, CURLOT_STRING, 0},
@@ -242,7 +256,7 @@ index e69c658b0c..86eec3370b 100644
    {"TRANSFERTEXT", CURLOPT_TRANSFERTEXT, CURLOT_LONG, 0},
    {"TRANSFER_ENCODING", CURLOPT_TRANSFER_ENCODING, CURLOT_LONG, 0},
    {"UNIX_SOCKET_PATH", CURLOPT_UNIX_SOCKET_PATH, CURLOT_STRING, 0},
-@@ -373,6 +388,6 @@ struct curl_easyoption Curl_easyopts[] = {
+@@ -373,6 +389,6 @@ struct curl_easyoption Curl_easyopts[] = {
   */
  int Curl_easyopts_check(void)
  {
@@ -251,7 +265,7 @@ index e69c658b0c..86eec3370b 100644
  }
  #endif
 diff --git a/lib/getinfo.c b/lib/getinfo.c
-index f1574e097b..48bbacf0c1 100644
+index f1574e0..48bbacf 100644
 --- a/lib/getinfo.c
 +++ b/lib/getinfo.c
 @@ -180,7 +180,6 @@ static CURLcode getinfo_char(struct Curl_easy *data, CURLINFO info,
@@ -263,7 +277,7 @@ index f1574e097b..48bbacf0c1 100644
      return CURLE_UNKNOWN_OPTION;
    }
 diff --git a/lib/http.c b/lib/http.c
-index 40ef70df50..b214070f42 100644
+index 40ef70d..b214070 100644
 --- a/lib/http.c
 +++ b/lib/http.c
 @@ -2029,12 +2029,28 @@ CURLcode Curl_add_custom_headers(struct Curl_easy *data,
@@ -410,7 +424,7 @@ index 40ef70df50..b214070f42 100644
      e = Curl_dynhds_getn(&req->headers, i);
      if(!h2_non_field(e->name, e->namelen)) {
 diff --git a/lib/http2.c b/lib/http2.c
-index c8b059498f..78c408acfe 100644
+index c8b0594..78c408a 100644
 --- a/lib/http2.c
 +++ b/lib/http2.c
 @@ -69,7 +69,7 @@
@@ -750,10 +764,10 @@ index c8b059498f..78c408acfe 100644
    case HTTPREQ_POST:
    case HTTPREQ_POST_FORM:
 diff --git a/lib/setopt.c b/lib/setopt.c
-index 0d399adfe8..2d388c3436 100644
+index 0d399ad..7f32190 100644
 --- a/lib/setopt.c
 +++ b/lib/setopt.c
-@@ -3170,6 +3170,79 @@ CURLcode Curl_vsetopt(struct Curl_easy *data, CURLoption option, va_list param)
+@@ -3170,6 +3170,83 @@ CURLcode Curl_vsetopt(struct Curl_easy *data, CURLoption option, va_list param)
    case CURLOPT_QUICK_EXIT:
      data->set.quick_exit = (0 != va_arg(param, long)) ? 1L:0L;
      break;
@@ -787,6 +801,10 @@ index 0d399adfe8..2d388c3436 100644
 +    break;
 +  case CURLOPT_HTTP3_FP_TLS:
 +    result = Curl_setstropt(&data->set.str[STRING_HTTP3_FP_TLS],
++                            va_arg(param, char *));
++    break;
++  case CURLOPT_HTTP3_FP_H3:
++    result = Curl_setstropt(&data->set.str[STRING_HTTP3_FP_H3],
 +                            va_arg(param, char *));
 +    break;
 +  case CURLOPT_TLS_EXTENSION_PERMUTATION_HTTP3:
@@ -834,7 +852,7 @@ index 0d399adfe8..2d388c3436 100644
      /* unknown tag and its companion, just ignore: */
      result = CURLE_UNKNOWN_OPTION;
 diff --git a/lib/socks.c b/lib/socks.c
-index a7b5ab07e4..3993bbd4be 100644
+index a7b5ab0..3993bbd 100644
 --- a/lib/socks.c
 +++ b/lib/socks.c
 @@ -1053,6 +1053,543 @@ CONNECT_REQ_SEND:
@@ -1382,7 +1400,7 @@ index a7b5ab07e4..3993bbd4be 100644
                                struct socks_state *sxstate,
                                struct Curl_easy *data)
 diff --git a/lib/socks.h b/lib/socks.h
-index a3adcc6e91..f00e27c628 100644
+index a3adcc6..f00e27c 100644
 --- a/lib/socks.h
 +++ b/lib/socks.h
 @@ -31,6 +31,8 @@
@@ -1462,7 +1480,7 @@ index a3adcc6e91..f00e27c628 100644
  
  #endif /* CURL_DISABLE_PROXY */
 diff --git a/lib/url.c b/lib/url.c
-index 61dad442dd..166cc6f8aa 100644
+index 61dad44..166cc6f 100644
 --- a/lib/url.c
 +++ b/lib/url.c
 @@ -3613,6 +3613,7 @@ static CURLcode create_conn(struct Curl_easy *data,
@@ -1474,7 +1492,7 @@ index 61dad442dd..166cc6f8aa 100644
      data->set.str[STRING_SSL_PINNEDPUBLICKEY];
    data->set.ssl.primary.cert_blob = data->set.blobs[BLOB_CERT];
 diff --git a/lib/urldata.h b/lib/urldata.h
-index dff26e6b4b..20f6987af7 100644
+index dff26e6..17eb583 100644
 --- a/lib/urldata.h
 +++ b/lib/urldata.h
 @@ -273,6 +273,7 @@ struct ssl_primary_config {
@@ -1485,7 +1503,7 @@ index dff26e6b4b..20f6987af7 100644
    char *pinned_key;
    char *CRLfile;         /* CRL to check certificate revocation */
    struct curl_blob *cert_blob;
-@@ -1600,15 +1601,29 @@ enum dupstring {
+@@ -1600,15 +1601,30 @@ enum dupstring {
    STRING_SSL_EC_CURVES,
    STRING_AWS_SIGV4, /* Parameters for V4 signature */
    STRING_HAPROXY_CLIENT_IP,     /* CURLOPT_HAPROXY_CLIENT_IP */
@@ -1506,6 +1524,7 @@ index dff26e6b4b..20f6987af7 100644
 +  STRING_HTTP3_FP_SETTINGS,
 +  STRING_HTTP3_FP_TRANSPORT_PARAMS,
 +  STRING_HTTP3_FP_TLS,
++  STRING_HTTP3_FP_H3,
 +  STRING_TLS_EXTENSION_PERMUTATION_HTTP3, /* HTTP/3-only extension order */
 +  STRING_SSL_VERIFY_SIGALGS_HTTP3, /* HTTP/3-only sigalgs */
  
@@ -1518,7 +1537,7 @@ index dff26e6b4b..20f6987af7 100644
    STRING_LAST /* not used, just an end-of-list marker */
  };
  
-@@ -1920,6 +1935,9 @@ struct UserDefined {
+@@ -1920,6 +1936,9 @@ struct UserDefined {
  #ifdef USE_WEBSOCKETS
    BIT(ws_raw_mode);
  #endif
@@ -1529,7 +1548,7 @@ index dff26e6b4b..20f6987af7 100644
  
  struct Names {
 diff --git a/lib/vquic/curl_ngtcp2.c b/lib/vquic/curl_ngtcp2.c
-index 7d681e5853..6cf0bdd4ec 100644
+index 7d681e5..b5e2334 100644
 --- a/lib/vquic/curl_ngtcp2.c
 +++ b/lib/vquic/curl_ngtcp2.c
 @@ -24,6 +24,8 @@
@@ -1571,7 +1590,7 @@ index 7d681e5853..6cf0bdd4ec 100644
  /* A stream window is the maximum amount we need to buffer for
   * each active transfer. We use HTTP/3 flow control and only ACK
   * when we take things out of the buffer.
-@@ -166,6 +175,21 @@ struct cf_ngtcp2_ctx {
+@@ -166,6 +175,29 @@ struct cf_ngtcp2_ctx {
  #ifdef USE_OPENSSL
    BIT(x509_store_setup);             /* if x509 store has been set up */
  #endif
@@ -1582,18 +1601,26 @@ index 7d681e5853..6cf0bdd4ec 100644
 +  BIT(socks5_target_resolving);        /* datagram DST resolve in flight */
 +  /* HTTP/3 fingerprint profile (CURLOPT_HTTP3_FP_*) */
 +  size_t fp_scid_len;                /* client source CID length, 0..20 */
++  size_t fp_dcid_len;                /* initial destination CID length, 8..20 */
++  size_t fp_initial_dgram_size;      /* Initial datagram padding size, 0=default */
 +  nghttp3_settings_entry fp_h3_settings[NGHTTP3_FP_MAX_SETTINGS];
 +  size_t fp_h3_settings_len;
 +  ngtcp2_tp_entry fp_tp[NGTCP2_FP_MAX_TP];
 +  uint8_t fp_tp_blob[NGTCP2_FP_MAX_TP * 16]; /* backing data for fp_tp */
 +  size_t fp_tp_blob_len;
 +  size_t fp_tp_len;
++  char fp_priority[64];              /* RFC 9218 priority value for PRIORITY_UPDATE */
++  size_t fp_priority_len;
 +  BIT(fp_rand);                      /* Chrome-style per-connection
 +                                        randomization (fp-tls rand=on) */
++  BIT(fp_pn_space_shared);           /* shared packet number space across levels */
++  BIT(fp_initial_ping);              /* force PING in Initial flight */
++  BIT(fp_ctrl_grease);               /* GREASE frame on control stream */
++  BIT(fp_qpack_streams);             /* open/bind QPACK uni streams eagerly */
  };
  
  /* How to access `call_data` from a cf_ngtcp2 filter */
-@@ -327,9 +351,510 @@ static void qlog_callback(void *user_data, uint32_t flags,
+@@ -327,9 +359,679 @@ static void qlog_callback(void *user_data, uint32_t flags,
  
  }
  
@@ -1698,26 +1725,195 @@ index 7d681e5853..6cf0bdd4ec 100644
 +  *pval = v - (v % 31) + 2;
 +}
 +
-+/* Parse CURLOPT_HTTP3_FP_QUIC: "scid=<len>" sets the client source
-+ * connection ID length (0-20). */
++/* Parse CURLOPT_HTTP3_FP_QUIC: semicolon-separated key=value options:
++ *   scid=<0..20>           client source CID length (default 20)
++ *   dcid=<8..20>           initial destination CID length (default 20)
++ *   dgram=<0|1200..65535>  Initial datagram padding size (default 1200)
++ *   pn_space=shared|separate  shared packet number space (default separate)
++ *   ping=on|off            force PING in the Initial flight (default off)
++ */
 +static CURLcode quic_fp_parse_quic(struct cf_ngtcp2_ctx *ctx,
 +                                   struct Curl_easy *data)
 +{
 +  const char *opt = data->set.str[STRING_HTTP3_FP_QUIC];
-+  uint64_t len;
++  const char *p;
 +
 +  ctx->fp_scid_len = NGTCP2_MAX_CIDLEN;
++  ctx->fp_dcid_len = NGTCP2_MAX_CIDLEN;
++  ctx->fp_initial_dgram_size = 0;
++  ctx->fp_pn_space_shared = 0;
++  ctx->fp_initial_ping = 0;
 +  if(!opt || !*opt)
 +    return CURLE_OK;
 +
-+  if(strncmp(opt, "scid=", 5) || !quic_fp_parse_u64(opt + 5, &len) ||
-+     len > NGTCP2_MAX_CIDLEN) {
-+    failf(data, "invalid CURLOPT_HTTP3_FP_QUIC: '%s' "
-+          "(expected \"scid=<0..%d>\")", opt, NGTCP2_MAX_CIDLEN);
-+    return CURLE_BAD_FUNCTION_ARGUMENT;
++  p = opt;
++  while(*p) {
++    const char *sep = strchr(p, ';');
++    const char *end = sep ? sep : p + strlen(p);
++    const char *eq = memchr(p, '=', (size_t)(end - p));
++    size_t klen, vlen;
++    char valbuf[32];
++    uint64_t val;
++
++    if(end == p) {
++      p = sep ? sep + 1 : end;
++      continue;
++    }
++    if(!eq || eq == p) {
++      failf(data, "invalid CURLOPT_HTTP3_FP_QUIC entry: '%.*s'",
++            (int)(end - p), p);
++      return CURLE_BAD_FUNCTION_ARGUMENT;
++    }
++    klen = (size_t)(eq - p);
++    vlen = (size_t)(end - eq - 1);
++    if(vlen >= sizeof(valbuf)) {
++      failf(data, "invalid CURLOPT_HTTP3_FP_QUIC entry: '%.*s'",
++            (int)(end - p), p);
++      return CURLE_BAD_FUNCTION_ARGUMENT;
++    }
++    memcpy(valbuf, eq + 1, vlen);
++    valbuf[vlen] = '\0';
++
++    if(klen == 4 && !strncmp(p, "scid", 4)) {
++      if(!quic_fp_parse_u64(valbuf, &val) || val > NGTCP2_MAX_CIDLEN) {
++        failf(data, "invalid scid in CURLOPT_HTTP3_FP_QUIC: '%s'", valbuf);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++      ctx->fp_scid_len = (size_t)val;
++    }
++    else if(klen == 4 && !strncmp(p, "dcid", 4)) {
++      if(!quic_fp_parse_u64(valbuf, &val) ||
++         val < NGTCP2_MIN_INITIAL_DCIDLEN || val > NGTCP2_MAX_CIDLEN) {
++        failf(data, "invalid dcid in CURLOPT_HTTP3_FP_QUIC: '%s'", valbuf);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++      ctx->fp_dcid_len = (size_t)val;
++    }
++    else if(klen == 5 && !strncmp(p, "dgram", 5)) {
++      if(!quic_fp_parse_u64(valbuf, &val) ||
++         (val && (val < NGTCP2_MAX_UDP_PAYLOAD_SIZE || val > 65535))) {
++        failf(data, "invalid dgram in CURLOPT_HTTP3_FP_QUIC: '%s'", valbuf);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++      ctx->fp_initial_dgram_size = (size_t)val;
++    }
++    else if(klen == 8 && !strncmp(p, "pn_space", 8)) {
++      if(vlen == 6 && !strncmp(valbuf, "shared", 6))
++        ctx->fp_pn_space_shared = 1;
++      else if(vlen == 8 && !strncmp(valbuf, "separate", 8))
++        ctx->fp_pn_space_shared = 0;
++      else {
++        failf(data, "invalid pn_space in CURLOPT_HTTP3_FP_QUIC: '%s'",
++              valbuf);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
++    else if(klen == 4 && !strncmp(p, "ping", 4)) {
++      if(vlen == 2 && !strncmp(valbuf, "on", 2))
++        ctx->fp_initial_ping = 1;
++      else if(vlen == 3 && !strncmp(valbuf, "off", 3))
++        ctx->fp_initial_ping = 0;
++      else {
++        failf(data, "invalid ping in CURLOPT_HTTP3_FP_QUIC: '%s'", valbuf);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
++    else {
++      failf(data, "unknown CURLOPT_HTTP3_FP_QUIC key: '%.*s'",
++            (int)klen, p);
++      return CURLE_BAD_FUNCTION_ARGUMENT;
++    }
++
++    if(!sep)
++      break;
++    p = sep + 1;
 +  }
-+  ctx->fp_scid_len = (size_t)len;
-+  infof(data, "HTTP/3 fp: source connection ID length %zu", ctx->fp_scid_len);
++  infof(data, "HTTP/3 fp: scid=%zu dcid=%zu dgram=%zu pn_space=%s ping=%s",
++        ctx->fp_scid_len, ctx->fp_dcid_len, ctx->fp_initial_dgram_size,
++        ctx->fp_pn_space_shared ? "shared" : "separate",
++        ctx->fp_initial_ping ? "on" : "off");
++  return CURLE_OK;
++}
++
++/* Parse CURLOPT_HTTP3_FP_H3: semicolon-separated key=value options:
++ *   ctrl_grease=on|off     GREASE frame on control stream (default off)
++ *   qpack_streams=on|off   open/bind QPACK uni streams (default on)
++ *   priority=<value>       PRIORITY_UPDATE value, e.g. "u=0, i" (default off)
++ */
++static CURLcode quic_fp_parse_h3(struct cf_ngtcp2_ctx *ctx,
++                                 struct Curl_easy *data)
++{
++  const char *opt = data->set.str[STRING_HTTP3_FP_H3];
++  const char *p;
++
++  ctx->fp_ctrl_grease = 0;
++  ctx->fp_qpack_streams = 1;
++  ctx->fp_priority_len = 0;
++  ctx->fp_priority[0] = '\0';
++  if(!opt || !*opt)
++    return CURLE_OK;
++
++  p = opt;
++  while(*p) {
++    const char *sep = strchr(p, ';');
++    const char *end = sep ? sep : p + strlen(p);
++    const char *eq = memchr(p, '=', (size_t)(end - p));
++    size_t klen, vlen;
++
++    if(end == p) {
++      p = sep ? sep + 1 : end;
++      continue;
++    }
++    if(!eq || eq == p) {
++      failf(data, "invalid CURLOPT_HTTP3_FP_H3 entry: '%.*s'",
++            (int)(end - p), p);
++      return CURLE_BAD_FUNCTION_ARGUMENT;
++    }
++    klen = (size_t)(eq - p);
++    vlen = (size_t)(end - eq - 1);
++
++    if(klen == 11 && !strncmp(p, "ctrl_grease", 11)) {
++      if(vlen == 2 && !strncmp(eq + 1, "on", 2))
++        ctx->fp_ctrl_grease = 1;
++      else if(vlen == 3 && !strncmp(eq + 1, "off", 3))
++        ctx->fp_ctrl_grease = 0;
++      else {
++        failf(data, "invalid ctrl_grease value: '%.*s'", (int)vlen, eq + 1);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
++    else if(klen == 13 && !strncmp(p, "qpack_streams", 13)) {
++      if(vlen == 2 && !strncmp(eq + 1, "on", 2))
++        ctx->fp_qpack_streams = 1;
++      else if(vlen == 3 && !strncmp(eq + 1, "off", 3))
++        ctx->fp_qpack_streams = 0;
++      else {
++        failf(data, "invalid qpack_streams value: '%.*s'",
++              (int)vlen, eq + 1);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
++    else if(klen == 8 && !strncmp(p, "priority", 8)) {
++      if(vlen >= sizeof(ctx->fp_priority)) {
++        failf(data, "priority value too long");
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++      memcpy(ctx->fp_priority, eq + 1, vlen);
++      ctx->fp_priority[vlen] = '\0';
++      ctx->fp_priority_len = vlen;
++    }
++    else {
++      failf(data, "unknown CURLOPT_HTTP3_FP_H3 key: '%.*s'", (int)klen, p);
++      return CURLE_BAD_FUNCTION_ARGUMENT;
++    }
++
++    if(!sep)
++      break;
++    p = sep + 1;
++  }
++  infof(data, "HTTP/3 fp h3: ctrl_grease=%s qpack_streams=%s priority='%s'",
++        ctx->fp_ctrl_grease ? "on" : "off",
++        ctx->fp_qpack_streams ? "on" : "off", ctx->fp_priority);
 +  return CURLE_OK;
 +}
 +
@@ -2107,7 +2303,7 @@ index 7d681e5853..6cf0bdd4ec 100644
  {
    ngtcp2_settings *s = &ctx->settings;
    ngtcp2_transport_params *t = &ctx->transport_params;
-@@ -342,7 +867,20 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
+@@ -342,7 +1044,20 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
    s->log_printf = NULL;
  #endif
  
@@ -2129,7 +2325,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    s->initial_ts = pktx->ts;
    s->handshake_timeout = QUIC_HANDSHAKE_TIMEOUT;
    s->max_window = 100 * ctx->max_stream_window;
-@@ -358,6 +896,7 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
+@@ -358,6 +1073,7 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
    if(ctx->qlogfd != -1) {
      s->qlog_write = qlog_callback;
    }
@@ -2137,7 +2333,7 @@ index 7d681e5853..6cf0bdd4ec 100644
  }
  
  #ifdef USE_OPENSSL
-@@ -421,6 +960,19 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -421,6 +1137,19 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
  
    SSL_CTX_set_default_verify_paths(ssl_ctx);
  
@@ -2157,7 +2353,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    {
      const char *curves = conn->ssl_config.curves ?
        conn->ssl_config.curves : QUIC_GROUPS;
-@@ -448,6 +1000,15 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -448,6 +1177,15 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
      SSL_CTX_set_keylog_callback(ssl_ctx, keylog_callback);
    }
  
@@ -2173,7 +2369,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    /* OpenSSL always tries to verify the peer, this only says whether it should
     * fail to connect if the verification fails, or if it should continue
     * anyway. In the latter case the result of the verification is checked with
-@@ -455,6 +1016,207 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -455,6 +1193,207 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
    SSL_CTX_set_verify(ssl_ctx, conn->ssl_config.verifypeer ?
                       SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
  
@@ -2381,7 +2577,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    /* give application a chance to interfere with SSL set up. */
    if(data->set.ssl.fsslctx) {
      /* When a user callback is installed to modify the SSL_CTX,
-@@ -523,8 +1285,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -523,8 +1462,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    SSL_set_connect_state(ctx->ssl);
    SSL_set_quic_use_legacy_codepoint(ctx->ssl, 0);
  
@@ -2392,7 +2588,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    if(alpn)
      SSL_set_alpn_protos(ctx->ssl, alpn, (int)alpnlen);
  
-@@ -588,13 +1350,11 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -588,13 +1527,11 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    }
  
    /* strip the first byte (the length) from NGHTTP3_ALPN_H3 */
@@ -2409,7 +2605,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    return CURLE_OK;
  }
  #elif defined(USE_WOLFSSL)
-@@ -718,8 +1478,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -718,8 +1655,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    wolfSSL_set_connect_state(ctx->ssl);
    wolfSSL_set_quic_use_legacy_codepoint(ctx->ssl, 0);
  
@@ -2420,7 +2616,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    if(alpn)
      wolfSSL_set_alpn_protos(ctx->ssl, alpn, (int)alpnlen);
  
-@@ -1084,7 +1844,23 @@ static int cf_ngtcp2_get_select_socks(struct Curl_cfilter *cf,
+@@ -1084,7 +2021,23 @@ static int cf_ngtcp2_get_select_socks(struct Curl_cfilter *cf,
    struct cf_call_data save;
  
    CF_DATA_SAVE(save, cf, data);
@@ -2444,10 +2640,18 @@ index 7d681e5853..6cf0bdd4ec 100644
  
    /* in HTTP/3 we can always get a frame, so check read */
    rv |= GETSOCK_READSOCK(0);
-@@ -1383,6 +2159,34 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
+@@ -1378,11 +2331,41 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
+   int rc;
+   int64_t ctrl_stream_id, qpack_enc_stream_id, qpack_dec_stream_id;
+ 
+-  if(ngtcp2_conn_get_streams_uni_left(ctx->qconn) < 3) {
++  if(ngtcp2_conn_get_streams_uni_left(ctx->qconn) <
++     (ctx->fp_qpack_streams ? 3 : 1)) {
+     return CURLE_QUIC_CONNECT_ERROR;
    }
  
    nghttp3_settings_default(&ctx->h3settings);
++  ctx->h3settings.fp_ctrl_grease = ctx->fp_ctrl_grease;
 +  if(ctx->fp_h3_settings_len) {
 +    /* fingerprint profile: keep the protocol-facing fields consistent
 +       with the configured values and send exactly those SETTINGS */
@@ -2479,7 +2683,67 @@ index 7d681e5853..6cf0bdd4ec 100644
  
    rc = nghttp3_conn_client_new(&ctx->h3conn,
                                 &ngh3_callbacks,
-@@ -2347,6 +3151,8 @@ static void cf_ngtcp2_ctx_clear(struct cf_ngtcp2_ctx *ctx)
+@@ -1406,23 +2389,25 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
+     goto fail;
+   }
+ 
+-  rc = ngtcp2_conn_open_uni_stream(ctx->qconn, &qpack_enc_stream_id, NULL);
+-  if(rc) {
+-    result = CURLE_QUIC_CONNECT_ERROR;
+-    goto fail;
+-  }
++  if(ctx->fp_qpack_streams) {
++    rc = ngtcp2_conn_open_uni_stream(ctx->qconn, &qpack_enc_stream_id, NULL);
++    if(rc) {
++      result = CURLE_QUIC_CONNECT_ERROR;
++      goto fail;
++    }
+ 
+-  rc = ngtcp2_conn_open_uni_stream(ctx->qconn, &qpack_dec_stream_id, NULL);
+-  if(rc) {
+-    result = CURLE_QUIC_CONNECT_ERROR;
+-    goto fail;
+-  }
++    rc = ngtcp2_conn_open_uni_stream(ctx->qconn, &qpack_dec_stream_id, NULL);
++    if(rc) {
++      result = CURLE_QUIC_CONNECT_ERROR;
++      goto fail;
++    }
+ 
+-  rc = nghttp3_conn_bind_qpack_streams(ctx->h3conn, qpack_enc_stream_id,
+-                                       qpack_dec_stream_id);
+-  if(rc) {
+-    result = CURLE_QUIC_CONNECT_ERROR;
+-    goto fail;
++    rc = nghttp3_conn_bind_qpack_streams(ctx->h3conn, qpack_enc_stream_id,
++                                         qpack_dec_stream_id);
++    if(rc) {
++      result = CURLE_QUIC_CONNECT_ERROR;
++      goto fail;
++    }
+   }
+ 
+   return CURLE_OK;
+@@ -1760,6 +2745,18 @@ static ssize_t h3_stream_open(struct Curl_cfilter *cf,
+     goto out;
+   }
+ 
++  if(ctx->fp_priority_len) {
++    rc = nghttp3_conn_set_client_stream_priority(
++        ctx->h3conn, stream->id,
++        (const uint8_t *)ctx->fp_priority, ctx->fp_priority_len);
++    if(rc) {
++      failf(data, "nghttp3_conn_set_client_stream_priority failed: %d", rc);
++      *err = CURLE_SEND_ERROR;
++      nwritten = -1;
++      goto out;
++    }
++  }
++
+   if(Curl_trc_is_verbose(data)) {
+     infof(data, "[HTTP/3] [%" PRId64 "] OPENED stream for %s",
+           stream->id, data->state.url);
+@@ -2347,6 +3344,8 @@ static void cf_ngtcp2_ctx_clear(struct cf_ngtcp2_ctx *ctx)
  
    memset(ctx, 0, sizeof(*ctx));
    ctx->qlogfd = -1;
@@ -2488,7 +2752,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    ctx->call_data = save;
  }
  
-@@ -2372,6 +3178,13 @@ static void cf_ngtcp2_close(struct Curl_cfilter *cf, struct Curl_easy *data)
+@@ -2372,6 +3371,13 @@ static void cf_ngtcp2_close(struct Curl_cfilter *cf, struct Curl_easy *data)
              SOCKERRNO == EINTR);
      }
  
@@ -2502,7 +2766,7 @@ index 7d681e5853..6cf0bdd4ec 100644
      cf_ngtcp2_ctx_clear(ctx);
    }
  
-@@ -2387,6 +3200,8 @@ static void cf_ngtcp2_destroy(struct Curl_cfilter *cf, struct Curl_easy *data)
+@@ -2387,6 +3393,8 @@ static void cf_ngtcp2_destroy(struct Curl_cfilter *cf, struct Curl_easy *data)
    CF_DATA_SAVE(save, cf, data);
    CURL_TRC_CF(data, cf, "destroy");
    if(ctx) {
@@ -2511,10 +2775,12 @@ index 7d681e5853..6cf0bdd4ec 100644
      cf_ngtcp2_ctx_clear(ctx);
      free(ctx);
    }
-@@ -2432,19 +3247,33 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2432,19 +3440,36 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    if(result)
      return result;
  
+-  ctx->dcid.datalen = NGTCP2_MAX_CIDLEN;
+-  result = Curl_rand(data, ctx->dcid.data, NGTCP2_MAX_CIDLEN);
 +  /* fingerprint profile: parse the QUIC-level options first so the
 +     source connection ID length is known before generating CIDs. The
 +     SETTINGS are parsed here too (not in init_ngh3_conn, which runs
@@ -2522,24 +2788,27 @@ index 7d681e5853..6cf0bdd4ec 100644
 +  result = quic_fp_parse_quic(ctx, data);
 +  if(result)
 +    return result;
-+  result = quic_fp_parse_settings(ctx, data);
++  result = quic_fp_parse_h3(ctx, data);
 +  if(result)
 +    return result;
-+
-   ctx->dcid.datalen = NGTCP2_MAX_CIDLEN;
-   result = Curl_rand(data, ctx->dcid.data, NGTCP2_MAX_CIDLEN);
++  result = quic_fp_parse_settings(ctx, data);
    if(result)
      return result;
  
 -  ctx->scid.datalen = NGTCP2_MAX_CIDLEN;
 -  result = Curl_rand(data, ctx->scid.data, NGTCP2_MAX_CIDLEN);
-+  ctx->scid.datalen = ctx->fp_scid_len;
-+  if(ctx->fp_scid_len)
-+    result = Curl_rand(data, ctx->scid.data, ctx->fp_scid_len);
++  ctx->dcid.datalen = ctx->fp_dcid_len;
++  result = Curl_rand(data, ctx->dcid.data, ctx->fp_dcid_len);
    if(result)
      return result;
  
 -  (void)Curl_qlogdir(data, ctx->scid.data, NGTCP2_MAX_CIDLEN, &qfd);
++  ctx->scid.datalen = ctx->fp_scid_len;
++  if(ctx->fp_scid_len)
++    result = Curl_rand(data, ctx->scid.data, ctx->fp_scid_len);
++  if(result)
++    return result;
++
 +  (void)Curl_qlogdir(data, ctx->scid.data, ctx->fp_scid_len, &qfd);
    ctx->qlogfd = qfd; /* -1 if failure above */
 -  quic_settings(ctx, data, pktx);
@@ -2549,7 +2818,7 @@ index 7d681e5853..6cf0bdd4ec 100644
  
    result = vquic_ctx_init(&ctx->q);
    if(result)
-@@ -2474,6 +3303,17 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2474,6 +3499,42 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    if(rc)
      return CURLE_QUIC_CONNECT_ERROR;
  
@@ -2564,10 +2833,35 @@ index 7d681e5853..6cf0bdd4ec 100644
 +    }
 +  }
 +
++  if(ctx->fp_initial_dgram_size) {
++    rc = ngtcp2_conn_set_fp_initial_dgram_size(
++        ctx->qconn, ctx->fp_initial_dgram_size);
++    if(rc) {
++      failf(data, "failed to set initial datagram size");
++      return CURLE_QUIC_CONNECT_ERROR;
++    }
++  }
++
++  if(ctx->fp_pn_space_shared) {
++    rc = ngtcp2_conn_set_fp_shared_pkt_num_space(ctx->qconn, 1);
++    if(rc) {
++      failf(data, "failed to enable shared packet number space");
++      return CURLE_QUIC_CONNECT_ERROR;
++    }
++  }
++
++  if(ctx->fp_initial_ping) {
++    rc = ngtcp2_conn_set_fp_initial_ping(ctx->qconn, 1);
++    if(rc) {
++      failf(data, "failed to enable initial PING frame");
++      return CURLE_QUIC_CONNECT_ERROR;
++    }
++  }
++
  #ifdef USE_GNUTLS
    ngtcp2_conn_set_tls_native_handle(ctx->qconn, ctx->gtls->session);
  #else
-@@ -2488,6 +3328,13 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2488,6 +3549,13 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    return CURLE_OK;
  }
  
@@ -2581,7 +2875,7 @@ index 7d681e5853..6cf0bdd4ec 100644
  static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
                                    struct Curl_easy *data,
                                    bool blocking, bool *done)
-@@ -2503,19 +3350,63 @@ static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
+@@ -2503,19 +3571,63 @@ static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
      return CURLE_OK;
    }
  
@@ -2652,7 +2946,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    if(ctx->reconnect_at.tv_sec && Curl_timediff(now, ctx->reconnect_at) < 0) {
      /* Not time yet to attempt the next connect */
      CURL_TRC_CF(data, cf, "waiting for reconnect time");
-@@ -2570,6 +3461,13 @@ out:
+@@ -2570,6 +3682,13 @@ out:
  
      CURL_TRC_CF(data, cf, "connect, remote closed, reconnect after %dms",
                  reconn_delay_ms);
@@ -2666,7 +2960,7 @@ index 7d681e5853..6cf0bdd4ec 100644
      Curl_conn_cf_close(cf->next, data);
      cf_ngtcp2_ctx_clear(ctx);
      result = Curl_conn_cf_connect(cf->next, data, FALSE, done);
-@@ -2587,8 +3485,9 @@ out:
+@@ -2587,8 +3706,9 @@ out:
      const char *r_ip = NULL;
      int r_port = 0;
  
@@ -2678,7 +2972,7 @@ index 7d681e5853..6cf0bdd4ec 100644
      infof(data, "QUIC connect to %s port %u failed: %s",
            r_ip, r_port, curl_easy_strerror(result));
    }
-@@ -2696,6 +3595,129 @@ struct Curl_cftype Curl_cft_http3 = {
+@@ -2696,6 +3816,129 @@ struct Curl_cftype Curl_cft_http3 = {
    cf_ngtcp2_query,
  };
  
@@ -2808,7 +3102,7 @@ index 7d681e5853..6cf0bdd4ec 100644
  CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
                                 struct Curl_easy *data,
                                 struct connectdata *conn,
-@@ -2704,6 +3726,7 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
+@@ -2704,6 +3947,7 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
    struct cf_ngtcp2_ctx *ctx = NULL;
    struct Curl_cfilter *cf = NULL, *udp_cf = NULL;
    CURLcode result;
@@ -2816,7 +3110,7 @@ index 7d681e5853..6cf0bdd4ec 100644
  
    (void)data;
    ctx = calloc(sizeof(*ctx), 1);
-@@ -2713,12 +3736,28 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
+@@ -2713,12 +3957,28 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
    }
    ctx->qlogfd = -1;
    cf_ngtcp2_ctx_clear(ctx);
@@ -2846,7 +3140,7 @@ index 7d681e5853..6cf0bdd4ec 100644
    if(result)
      goto out;
  
-@@ -2732,6 +3771,8 @@ out:
+@@ -2732,6 +3992,8 @@ out:
    if(result) {
      if(udp_cf)
        Curl_conn_cf_discard_sub(cf, udp_cf, data, TRUE);
@@ -2856,7 +3150,7 @@ index 7d681e5853..6cf0bdd4ec 100644
      Curl_safefree(ctx);
    }
 diff --git a/lib/vquic/vquic.c b/lib/vquic/vquic.c
-index 9a1a1bbb3c..ff5c0d431d 100644
+index 9a1a1bb..ff5c0d4 100644
 --- a/lib/vquic/vquic.c
 +++ b/lib/vquic/vquic.c
 @@ -51,6 +51,7 @@
@@ -3136,7 +3430,7 @@ index 9a1a1bbb3c..ff5c0d431d 100644
    return CURLE_OK;
  }
 diff --git a/lib/vquic/vquic_int.h b/lib/vquic/vquic_int.h
-index dbcd009d72..5f79bba081 100644
+index dbcd009..5f79bba 100644
 --- a/lib/vquic/vquic_int.h
 +++ b/lib/vquic/vquic_int.h
 @@ -45,6 +45,12 @@ struct cf_quic_ctx {
@@ -3153,7 +3447,7 @@ index dbcd009d72..5f79bba081 100644
  
  CURLcode vquic_ctx_init(struct cf_quic_ctx *qctx);
 diff --git a/lib/vtls/openssl.c b/lib/vtls/openssl.c
-index 9f9c8d136a..8844f27f87 100644
+index 9f9c8d1..8844f27 100644
 --- a/lib/vtls/openssl.c
 +++ b/lib/vtls/openssl.c
 @@ -32,6 +32,7 @@
@@ -3372,7 +3666,7 @@ index 9f9c8d136a..8844f27f87 100644
    { CURLSSLBACKEND_OPENSSL, "openssl" }, /* info */
  
 diff --git a/lib/vtls/openssl.h b/lib/vtls/openssl.h
-index 950faab889..bfead13c2b 100644
+index 950faab..bfead13 100644
 --- a/lib/vtls/openssl.h
 +++ b/lib/vtls/openssl.h
 @@ -56,6 +56,19 @@ CURLcode Curl_ossl_set_client_cert(struct Curl_easy *data,
@@ -3403,7 +3697,7 @@ index 950faab889..bfead13c2b 100644
  #endif /* USE_OPENSSL */
  #endif /* HEADER_CURL_SSLUSE_H */
 diff --git a/lib/vtls/vtls.c b/lib/vtls/vtls.c
-index 494b660a98..ee04b5c969 100644
+index 494b660..ee04b5c 100644
 --- a/lib/vtls/vtls.c
 +++ b/lib/vtls/vtls.c
 @@ -130,6 +130,178 @@ static bool blobcmp(struct curl_blob *first, struct curl_blob *second)
@@ -3602,7 +3896,7 @@ index 494b660a98..ee04b5c969 100644
    Curl_safefree(sslc->cert_blob);
    Curl_safefree(sslc->ca_info_blob);
 diff --git a/lib/vtls/vtls.h b/lib/vtls/vtls.h
-index 8ad1cf6def..44febbebbe 100644
+index 8ad1cf6..44febbe 100644
 --- a/lib/vtls/vtls.h
 +++ b/lib/vtls/vtls.h
 @@ -120,6 +120,22 @@ void Curl_ssl_sessionid_unlock(struct Curl_easy *data);
@@ -3629,7 +3923,7 @@ index 8ad1cf6def..44febbebbe 100644
   * Sessionid mutex must be locked (see Curl_ssl_sessionid_lock).
   * This will call engine-specific curlssl_session_free function, which must
 diff --git a/lib/vtls/vtls_int.h b/lib/vtls/vtls_int.h
-index a6e4544a87..4e861c57fe 100644
+index a6e4544..4e861c5 100644
 --- a/lib/vtls/vtls_int.h
 +++ b/lib/vtls/vtls_int.h
 @@ -215,6 +215,7 @@ CURLcode Curl_ssl_addsessionid(struct Curl_cfilter *cf,
@@ -3641,7 +3935,7 @@ index a6e4544a87..4e861c57fe 100644
  #include "gtls.h"           /* GnuTLS versions */
  #include "wolfssl.h"        /* wolfSSL versions */
 diff --git a/lib/ws.c b/lib/ws.c
-index 3c1964b860..d151c70e49 100644
+index 3c1964b..d151c70 100644
 --- a/lib/ws.c
 +++ b/lib/ws.c
 @@ -34,6 +34,7 @@

@@ -1,5 +1,5 @@
 diff --git a/lib/includes/nghttp3/nghttp3.h b/lib/includes/nghttp3/nghttp3.h
-index d3dd921..91df6c6 100644
+index d3dd921..23ddad0 100644
 --- a/lib/includes/nghttp3/nghttp3.h
 +++ b/lib/includes/nghttp3/nghttp3.h
 @@ -1614,6 +1614,11 @@ NGHTTP3_EXTERN nghttp3_ssize nghttp3_qpack_decoder_read_request(
@@ -14,7 +14,7 @@ index d3dd921..91df6c6 100644
  /**
   * @function
   *
-@@ -1899,6 +1904,15 @@ typedef struct nghttp3_settings {
+@@ -1899,6 +1904,24 @@ typedef struct nghttp3_settings {
     * .. version-added:: 1.13.0
     */
    nghttp3_qpack_indexing_strat qpack_indexing_strat;
@@ -27,14 +27,62 @@ index d3dd921..91df6c6 100644
 +   */
 +  nghttp3_settings_entry *fp_iv;
 +  size_t fp_ivlen;
++  /**
++   * :member:`fp_ctrl_grease` is nonzero to send a single GREASE frame
++   * on the client control stream immediately after the SETTINGS
++   * frame.  The GREASE frame has a reserved frame type of the form
++   * ``0x1f * N + 0x21``, randomly chosen per connection, and a
++   * 3-byte payload.  The default is 0 (disabled).  This is ignored on
++   * the server control stream.
++   */
++  uint8_t fp_ctrl_grease;
  } nghttp3_settings;
  
  #define NGHTTP3_PROTO_SETTINGS_V1 1
 diff --git a/lib/nghttp3_conn.c b/lib/nghttp3_conn.c
-index 04b50ac..7e8e267 100644
+index 04b50ac..56d4792 100644
 --- a/lib/nghttp3_conn.c
 +++ b/lib/nghttp3_conn.c
-@@ -332,6 +332,20 @@ static int conn_new(nghttp3_conn **pconn, int server, int callbacks_version,
+@@ -27,6 +27,7 @@
+ #include <assert.h>
+ #include <string.h>
+ #include <stdio.h>
++#include <time.h>
+ 
+ #include "nghttp3_mem.h"
+ #include "nghttp3_macro.h"
+@@ -282,6 +283,22 @@ static int cycle_less(const nghttp3_pq_entry *lhsx,
+   return rhs->cycle - lhs->cycle <= NGHTTP3_TNODE_MAX_CYCLE_GAP;
+ }
+ 
++/* conn_fallback_rand_seed returns a per-connection seed used when
++   callbacks.rand is not set. */
++static uint64_t conn_fallback_rand_seed(const nghttp3_conn *conn) {
++  static uint64_t seq = 0x9e3779b97f4a7c15ULL;
++  uint64_t x;
++
++  seq += 0x9e3779b97f4a7c15ULL;
++  x = seq ^ (uint64_t)(uintptr_t)conn ^ (uint64_t)time(NULL);
++  x += 0x9e3779b97f4a7c15ULL;
++  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++  x ^= x >> 31;
++
++  return x ? x : 0x9e3779b97f4a7c15ULL;
++}
++
+ static int conn_new(nghttp3_conn **pconn, int server, int callbacks_version,
+                     const nghttp3_callbacks *callbacks, int settings_version,
+                     const nghttp3_settings *settings, const nghttp3_mem *mem,
+@@ -320,6 +337,7 @@ static int conn_new(nghttp3_conn **pconn, int server, int callbacks_version,
+     callbacks->rand((uint8_t *)&map_seed, sizeof(map_seed));
+   } else {
+     map_seed = 0;
++    conn->rng_state = conn_fallback_rand_seed(conn);
+   }
+ 
+   nghttp3_map_init(&conn->streams, map_seed, mem);
+@@ -332,6 +350,20 @@ static int conn_new(nghttp3_conn **pconn, int server, int callbacks_version,
    nghttp3_qpack_encoder_set_indexing_strat(&conn->qenc,
                                             settings->qpack_indexing_strat);
  
@@ -55,6 +103,52 @@ index 04b50ac..7e8e267 100644
    nghttp3_pq_init(&conn->qpack_blocked_streams, ricnt_less, mem);
  
    for (i = 0; i < NGHTTP3_URGENCY_LEVELS; ++i) {
+@@ -2511,7 +2543,6 @@ int nghttp3_conn_submit_request(nghttp3_conn *conn, int64_t stream_id,
+   int rv;
+ 
+   assert(!conn->server);
+-  assert(conn->tx.qenc);
+   assert(stream_id >= 0);
+   assert(stream_id <= (int64_t)NGHTTP3_MAX_VARINT);
+   assert(nghttp3_client_stream_bidi(stream_id));
+@@ -2551,7 +2582,6 @@ int nghttp3_conn_submit_info(nghttp3_conn *conn, int64_t stream_id,
+   /* TODO Verify that it is allowed to send info (non-final response)
+      now. */
+   assert(conn->server);
+-  assert(conn->tx.qenc);
+ 
+   stream = nghttp3_conn_find_stream(conn, stream_id);
+   if (stream == NULL) {
+@@ -2568,7 +2598,6 @@ int nghttp3_conn_submit_response(nghttp3_conn *conn, int64_t stream_id,
+ 
+   /* TODO Verify that it is allowed to send response now. */
+   assert(conn->server);
+-  assert(conn->tx.qenc);
+ 
+   stream = nghttp3_conn_find_stream(conn, stream_id);
+   if (stream == NULL) {
+@@ -2587,7 +2616,6 @@ int nghttp3_conn_submit_trailers(nghttp3_conn *conn, int64_t stream_id,
+   nghttp3_stream *stream;
+ 
+   /* TODO Verify that it is allowed to send trailer now. */
+-  assert(conn->tx.qenc);
+ 
+   stream = nghttp3_conn_find_stream(conn, stream_id);
+   if (stream == NULL) {
+diff --git a/lib/nghttp3_conn.h b/lib/nghttp3_conn.h
+index 6841b1c..c9bba0f 100644
+--- a/lib/nghttp3_conn.h
++++ b/lib/nghttp3_conn.h
+@@ -91,6 +91,9 @@ struct nghttp3_conn {
+   } sched[NGHTTP3_URGENCY_LEVELS];
+   const nghttp3_mem *mem;
+   void *user_data;
++  /* rng_state is the fallback PRNG state used when callbacks.rand is
++     not set. */
++  uint64_t rng_state;
+   int server;
+   uint16_t flags;
+ 
 diff --git a/lib/nghttp3_frame.h b/lib/nghttp3_frame.h
 index 7806cad..9da09db 100644
 --- a/lib/nghttp3_frame.h
@@ -108,10 +202,93 @@ index 2b03dc5..9fc4c70 100644
      unsigned long int: nghttp3_min_unsigned_long_int,                          \
      unsigned int: nghttp3_min_unsigned_int,                                    \
 diff --git a/lib/nghttp3_stream.c b/lib/nghttp3_stream.c
-index 0929800..13b3329 100644
+index 0929800..aa2b0b3 100644
 --- a/lib/nghttp3_stream.c
 +++ b/lib/nghttp3_stream.c
-@@ -341,6 +341,40 @@ int nghttp3_stream_write_settings(nghttp3_stream *stream,
+@@ -326,6 +326,82 @@ int nghttp3_stream_write_stream_type(nghttp3_stream *stream) {
+   return nghttp3_stream_outq_add(stream, &tbuf);
+ }
+ 
++static uint64_t stream_rand_uint64(nghttp3_stream *stream) {
++  nghttp3_conn *conn = stream->conn;
++  uint64_t v;
++
++  assert(conn);
++
++  if (conn->callbacks.rand) {
++    conn->callbacks.rand((uint8_t *)&v, sizeof(v));
++    return v;
++  }
++
++  v = conn->rng_state ? conn->rng_state : 0x9e3779b97f4a7c15ULL;
++
++  v ^= v >> 12;
++  v ^= v << 25;
++  v ^= v >> 27;
++
++  conn->rng_state = v;
++
++  return v * 0x2545f4914f6cdd1dULL;
++}
++
++static uint64_t stream_grease_frame_type(nghttp3_stream *stream) {
++  /* Choose N in [2^31, 2^33) so that the reserved frame type
++     0x1f * N + 0x21 is in the same order of magnitude as the one
++     observed from Chrome. */
++  uint64_t n =
++    (stream_rand_uint64(stream) & ((1ULL << 33) - 1)) | (1ULL << 31);
++
++  return 0x1f * n + 0x21;
++}
++
++static int stream_write_grease(nghttp3_stream *stream, uint64_t type) {
++  static const uint8_t payload[3] = {0};
++  size_t len =
++    nghttp3_frame_write_hd_len(type, sizeof(payload)) + sizeof(payload);
++  nghttp3_buf *chunk;
++  nghttp3_typed_buf tbuf;
++  int rv;
++
++  rv = nghttp3_stream_ensure_chunk(stream, len);
++  if (rv != 0) {
++    return rv;
++  }
++
++  chunk = nghttp3_stream_get_chunk(stream);
++  nghttp3_typed_buf_shared_init(&tbuf, chunk);
++
++  chunk->last = nghttp3_frame_write_hd(chunk->last, type, sizeof(payload));
++  chunk->last = nghttp3_cpymem(chunk->last, payload, sizeof(payload));
++
++  tbuf.buf.last = chunk->last;
++
++  rv = nghttp3_stream_outq_add(stream, &tbuf);
++  if (rv != 0) {
++    return rv;
++  }
++
++  stream->flags |= NGHTTP3_STREAM_FLAG_GREASE_SENT;
++
++  return 0;
++}
++
++static int stream_maybe_write_ctrl_grease(nghttp3_stream *stream) {
++  nghttp3_conn *conn = stream->conn;
++
++  if (conn == NULL || conn->server || conn->tx.ctrl != stream ||
++      stream->type != NGHTTP3_STREAM_TYPE_CONTROL ||
++      !conn->local.settings.fp_ctrl_grease ||
++      (stream->flags & NGHTTP3_STREAM_FLAG_GREASE_SENT)) {
++    return 0;
++  }
++
++  return stream_write_grease(stream, stream_grease_frame_type(stream));
++}
++
+ int nghttp3_stream_write_settings(nghttp3_stream *stream,
+                                   const nghttp3_frame_settings *infr) {
+   size_t len;
+@@ -341,6 +417,45 @@ int nghttp3_stream_write_settings(nghttp3_stream *stream,
    const nghttp3_settings *local_settings = infr->local_settings;
    uint64_t payloadlen;
  
@@ -146,9 +323,71 @@ index 0929800..13b3329 100644
 +
 +    tbuf.buf.last = chunk->last;
 +
-+    return nghttp3_stream_outq_add(stream, &tbuf);
++    rv = nghttp3_stream_outq_add(stream, &tbuf);
++    if (rv != 0) {
++      return rv;
++    }
++
++    return stream_maybe_write_ctrl_grease(stream);
 +  }
 +
    ents[0] = (nghttp3_settings_entry){
      .id = NGHTTP3_SETTINGS_ID_MAX_FIELD_SECTION_SIZE,
      .value = local_settings->max_field_section_size,
+@@ -386,7 +501,12 @@ int nghttp3_stream_write_settings(nghttp3_stream *stream,
+ 
+   tbuf.buf.last = chunk->last;
+ 
+-  return nghttp3_stream_outq_add(stream, &tbuf);
++  rv = nghttp3_stream_outq_add(stream, &tbuf);
++  if (rv != 0) {
++    return rv;
++  }
++
++  return stream_maybe_write_ctrl_grease(stream);
+ }
+ 
+ int nghttp3_stream_write_goaway(nghttp3_stream *stream,
+@@ -506,6 +626,13 @@ int nghttp3_stream_write_header_block(nghttp3_stream *stream,
+ 
+   nghttp3_buf_wrap_init(&pbuf, raw_pbuf, sizeof(raw_pbuf));
+ 
++  if (qenc_stream == NULL) {
++    /* The QPACK encoder stream is not bound.  Disable the dynamic
++       table so that header blocks never reference dynamic entries
++       whose encoder instructions cannot be sent. */
++    nghttp3_qpack_encoder_set_max_dtable_capacity(qenc, 0);
++  }
++
+   rv = nghttp3_qpack_encoder_encode(qenc, &pbuf, rbuf, ebuf, stream->node.id,
+                                     nva, nvlen);
+   if (rv != 0) {
+@@ -516,6 +643,14 @@ int nghttp3_stream_write_header_block(nghttp3_stream *stream,
+   rbuflen = nghttp3_buf_len(rbuf);
+   ebuflen = nghttp3_buf_len(ebuf);
+ 
++  if (qenc_stream == NULL && ebuflen) {
++    /* Discard QPACK encoder stream instructions (such as the
++       dynamic table capacity update) because the stream is not
++       bound. */
++    nghttp3_buf_reset(ebuf);
++    ebuflen = 0;
++  }
++
+   payloadlen = pbuflen + rbuflen;
+ 
+   len = nghttp3_frame_write_hd_len(frame_type, payloadlen) + pbuflen;
+diff --git a/lib/nghttp3_stream.h b/lib/nghttp3_stream.h
+index d313b1c..6127eb0 100644
+--- a/lib/nghttp3_stream.h
++++ b/lib/nghttp3_stream.h
+@@ -128,6 +128,9 @@ typedef struct nghttp3_stream_read_state {
+ /* NGHTTP3_STREAM_FLAG_PRIORITY_UPDATE_RECVED indicates that server
+    received PRIORITY_UPDATE frame for this stream. */
+ #define NGHTTP3_STREAM_FLAG_PRIORITY_UPDATE_RECVED 0x0800U
++/* NGHTTP3_STREAM_FLAG_GREASE_SENT indicates that a control stream
++   GREASE frame has been emitted. */
++#define NGHTTP3_STREAM_FLAG_GREASE_SENT 0x1000U
+ 
+ typedef enum nghttp3_stream_http_state {
+   NGHTTP3_HTTP_STATE_NONE,
