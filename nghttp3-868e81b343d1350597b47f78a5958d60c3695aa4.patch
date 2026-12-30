@@ -1,5 +1,5 @@
 diff --git a/lib/includes/nghttp3/nghttp3.h b/lib/includes/nghttp3/nghttp3.h
-index d3dd921..23ddad0 100644
+index d3dd921..ff550d0 100644
 --- a/lib/includes/nghttp3/nghttp3.h
 +++ b/lib/includes/nghttp3/nghttp3.h
 @@ -1614,6 +1614,11 @@ NGHTTP3_EXTERN nghttp3_ssize nghttp3_qpack_decoder_read_request(
@@ -14,7 +14,7 @@ index d3dd921..23ddad0 100644
  /**
   * @function
   *
-@@ -1899,6 +1904,24 @@ typedef struct nghttp3_settings {
+@@ -1899,6 +1904,25 @@ typedef struct nghttp3_settings {
     * .. version-added:: 1.13.0
     */
    nghttp3_qpack_indexing_strat qpack_indexing_strat;
@@ -32,7 +32,8 @@ index d3dd921..23ddad0 100644
 +   * on the client control stream immediately after the SETTINGS
 +   * frame.  The GREASE frame has a reserved frame type of the form
 +   * ``0x1f * N + 0x21``, randomly chosen per connection, and a
-+   * 3-byte payload.  The default is 0 (disabled).  This is ignored on
++   * payload length randomly chosen from [0, 3] bytes.  The default is
++   * 0 (disabled).  This is ignored on
 +   * the server control stream.
 +   */
 +  uint8_t fp_ctrl_grease;
@@ -202,10 +203,10 @@ index 2b03dc5..9fc4c70 100644
      unsigned long int: nghttp3_min_unsigned_long_int,                          \
      unsigned int: nghttp3_min_unsigned_int,                                    \
 diff --git a/lib/nghttp3_stream.c b/lib/nghttp3_stream.c
-index 0929800..aa2b0b3 100644
+index 0929800..96fdb4d 100644
 --- a/lib/nghttp3_stream.c
 +++ b/lib/nghttp3_stream.c
-@@ -326,6 +326,82 @@ int nghttp3_stream_write_stream_type(nghttp3_stream *stream) {
+@@ -326,6 +326,87 @@ int nghttp3_stream_write_stream_type(nghttp3_stream *stream) {
    return nghttp3_stream_outq_add(stream, &tbuf);
  }
  
@@ -242,9 +243,12 @@ index 0929800..aa2b0b3 100644
 +}
 +
 +static int stream_write_grease(nghttp3_stream *stream, uint64_t type) {
++  /* Chrome randomizes the GREASE frame payload length per connection,
++     observed values being 0, 1, 2 or 3.  Pick it uniformly at random
++     from [0, 3] here. */
 +  static const uint8_t payload[3] = {0};
-+  size_t len =
-+    nghttp3_frame_write_hd_len(type, sizeof(payload)) + sizeof(payload);
++  size_t payloadlen = (size_t)(stream_rand_uint64(stream) & 3);
++  size_t len = nghttp3_frame_write_hd_len(type, payloadlen) + payloadlen;
 +  nghttp3_buf *chunk;
 +  nghttp3_typed_buf tbuf;
 +  int rv;
@@ -257,8 +261,10 @@ index 0929800..aa2b0b3 100644
 +  chunk = nghttp3_stream_get_chunk(stream);
 +  nghttp3_typed_buf_shared_init(&tbuf, chunk);
 +
-+  chunk->last = nghttp3_frame_write_hd(chunk->last, type, sizeof(payload));
-+  chunk->last = nghttp3_cpymem(chunk->last, payload, sizeof(payload));
++  chunk->last = nghttp3_frame_write_hd(chunk->last, type, payloadlen);
++  if (payloadlen) {
++    chunk->last = nghttp3_cpymem(chunk->last, payload, payloadlen);
++  }
 +
 +  tbuf.buf.last = chunk->last;
 +
@@ -288,7 +294,7 @@ index 0929800..aa2b0b3 100644
  int nghttp3_stream_write_settings(nghttp3_stream *stream,
                                    const nghttp3_frame_settings *infr) {
    size_t len;
-@@ -341,6 +417,45 @@ int nghttp3_stream_write_settings(nghttp3_stream *stream,
+@@ -341,6 +422,45 @@ int nghttp3_stream_write_settings(nghttp3_stream *stream,
    const nghttp3_settings *local_settings = infr->local_settings;
    uint64_t payloadlen;
  
@@ -334,7 +340,7 @@ index 0929800..aa2b0b3 100644
    ents[0] = (nghttp3_settings_entry){
      .id = NGHTTP3_SETTINGS_ID_MAX_FIELD_SECTION_SIZE,
      .value = local_settings->max_field_section_size,
-@@ -386,7 +501,12 @@ int nghttp3_stream_write_settings(nghttp3_stream *stream,
+@@ -386,7 +506,12 @@ int nghttp3_stream_write_settings(nghttp3_stream *stream,
  
    tbuf.buf.last = chunk->last;
  
@@ -348,7 +354,7 @@ index 0929800..aa2b0b3 100644
  }
  
  int nghttp3_stream_write_goaway(nghttp3_stream *stream,
-@@ -506,6 +626,13 @@ int nghttp3_stream_write_header_block(nghttp3_stream *stream,
+@@ -506,6 +631,13 @@ int nghttp3_stream_write_header_block(nghttp3_stream *stream,
  
    nghttp3_buf_wrap_init(&pbuf, raw_pbuf, sizeof(raw_pbuf));
  
@@ -362,7 +368,7 @@ index 0929800..aa2b0b3 100644
    rv = nghttp3_qpack_encoder_encode(qenc, &pbuf, rbuf, ebuf, stream->node.id,
                                      nva, nvlen);
    if (rv != 0) {
-@@ -516,6 +643,14 @@ int nghttp3_stream_write_header_block(nghttp3_stream *stream,
+@@ -516,6 +648,14 @@ int nghttp3_stream_write_header_block(nghttp3_stream *stream,
    rbuflen = nghttp3_buf_len(rbuf);
    ebuflen = nghttp3_buf_len(ebuf);
  

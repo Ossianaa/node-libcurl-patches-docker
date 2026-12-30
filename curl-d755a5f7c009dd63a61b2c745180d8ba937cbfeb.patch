@@ -25,10 +25,10 @@ index 1b19c68..ae12c4c 100644
    if(WIN32)
      option(USE_WIN32_LDAP "Use Windows LDAP implementation" ON)
 diff --git a/include/curl/curl.h b/include/curl/curl.h
-index bf71d82..505d9cc 100644
+index bf71d82..1e7fcca 100644
 --- a/include/curl/curl.h
 +++ b/include/curl/curl.h
-@@ -2210,6 +2210,71 @@ typedef enum {
+@@ -2210,6 +2210,76 @@ typedef enum {
    /* set a specific client IP for HAProxy PROXY protocol header? */
    CURLOPT(CURLOPT_HAPROXY_CLIENT_IP, CURLOPTTYPE_STRINGPOINT, 323),
  
@@ -89,13 +89,18 @@ index bf71d82..505d9cc 100644
 +     Chrome starts at 1 and H3 fingerprint checkers report the value, so
 +     it is configurable here. */
 +  CURLOPT(CURLOPT_HTTP3_FP_INITIAL_PKT_NUM, CURLOPTTYPE_LONG, 338),
-+  /* HTTP/3 control-stream/QPACK fingerprint options, semicolon-separated
-+     key=value: "ctrl_grease=on|off" emit a GREASE frame on the control
-+     stream after SETTINGS (default off), "qpack_streams=on|off" open and
-+     bind QPACK encoder/decoder unidirectional streams eagerly (default
-+     on; Chrome opens only the control stream), "priority=<value>" submit
-+     an RFC 9218 PRIORITY_UPDATE for each request stream, e.g.
-+     "priority=u=0, i" (default off). */
++  /* HTTP/3 control-stream/QPACK/raw-packet fingerprint options,
++     semicolon-separated key=value: "ctrl_grease=on|off" emit a GREASE
++     frame on the control stream after SETTINGS (default off),
++     "qpack_streams=on|off" open and bind QPACK encoder/decoder
++     unidirectional streams eagerly (default on; Chrome opens only the
++     control stream), "priority=<value>" submit an RFC 9218
++     PRIORITY_UPDATE for each request stream, e.g. "priority=u=0, i"
++     (default off), "min_pkt_len=on|off" encode long-header Length as a
++     fixed 2-byte varint like Chrome (default off), "initial_pn_len2=on|off" use a 2-byte
++     packet number on the second client Initial packet (default off),
++     "coalesce=on|off" allow cross-level packet coalescing (default on),
++     "pmtud=on|off" enable Path MTU Discovery probes (default on). */
 +  CURLOPT(CURLOPT_HTTP3_FP_H3, CURLOPTTYPE_STRINGPOINT, 339),
    CURLOPT_LASTENTRY /* the last unused */
  } CURLoption;
@@ -1548,7 +1553,7 @@ index dff26e6..17eb583 100644
  
  struct Names {
 diff --git a/lib/vquic/curl_ngtcp2.c b/lib/vquic/curl_ngtcp2.c
-index 7d681e5..b5e2334 100644
+index 7d681e5..b4d601f 100644
 --- a/lib/vquic/curl_ngtcp2.c
 +++ b/lib/vquic/curl_ngtcp2.c
 @@ -24,6 +24,8 @@
@@ -1590,7 +1595,7 @@ index 7d681e5..b5e2334 100644
  /* A stream window is the maximum amount we need to buffer for
   * each active transfer. We use HTTP/3 flow control and only ACK
   * when we take things out of the buffer.
-@@ -166,6 +175,29 @@ struct cf_ngtcp2_ctx {
+@@ -166,6 +175,33 @@ struct cf_ngtcp2_ctx {
  #ifdef USE_OPENSSL
    BIT(x509_store_setup);             /* if x509 store has been set up */
  #endif
@@ -1617,10 +1622,14 @@ index 7d681e5..b5e2334 100644
 +  BIT(fp_initial_ping);              /* force PING in Initial flight */
 +  BIT(fp_ctrl_grease);               /* GREASE frame on control stream */
 +  BIT(fp_qpack_streams);             /* open/bind QPACK uni streams eagerly */
++  BIT(fp_minimal_pkt_len);           /* minimal long-header Length varint */
++  BIT(fp_initial_pn_len2);           /* 2-byte PN on second Initial packet */
++  BIT(fp_no_coalesce);               /* no cross-level packet coalescing */
++  BIT(fp_no_pmtud);                  /* disable PMTUD probes */
  };
  
  /* How to access `call_data` from a cf_ngtcp2 filter */
-@@ -327,9 +359,679 @@ static void qlog_callback(void *user_data, uint32_t flags,
+@@ -327,9 +363,734 @@ static void qlog_callback(void *user_data, uint32_t flags,
  
  }
  
@@ -1839,6 +1848,10 @@ index 7d681e5..b5e2334 100644
 + *   ctrl_grease=on|off     GREASE frame on control stream (default off)
 + *   qpack_streams=on|off   open/bind QPACK uni streams (default on)
 + *   priority=<value>       PRIORITY_UPDATE value, e.g. "u=0, i" (default off)
++ *   min_pkt_len=on|off     minimal long-header Length varint (default off)
++ *   initial_pn_len2=on|off 2-byte PN on second client Initial packet
++ *   coalesce=on|off        cross-level packet coalescing (default on)
++ *   pmtud=on|off           Path MTU Discovery probes (default on)
 + */
 +static CURLcode quic_fp_parse_h3(struct cf_ngtcp2_ctx *ctx,
 +                                 struct Curl_easy *data)
@@ -1848,6 +1861,10 @@ index 7d681e5..b5e2334 100644
 +
 +  ctx->fp_ctrl_grease = 0;
 +  ctx->fp_qpack_streams = 1;
++  ctx->fp_minimal_pkt_len = 0;
++  ctx->fp_initial_pn_len2 = 0;
++  ctx->fp_no_coalesce = 0;
++  ctx->fp_no_pmtud = 0;
 +  ctx->fp_priority_len = 0;
 +  ctx->fp_priority[0] = '\0';
 +  if(!opt || !*opt)
@@ -1902,6 +1919,48 @@ index 7d681e5..b5e2334 100644
 +      ctx->fp_priority[vlen] = '\0';
 +      ctx->fp_priority_len = vlen;
 +    }
++    else if(klen == 11 && !strncmp(p, "min_pkt_len", 11)) {
++      if(vlen == 2 && !strncmp(eq + 1, "on", 2))
++        ctx->fp_minimal_pkt_len = 1;
++      else if(vlen == 3 && !strncmp(eq + 1, "off", 3))
++        ctx->fp_minimal_pkt_len = 0;
++      else {
++        failf(data, "invalid min_pkt_len value: '%.*s'",
++              (int)vlen, eq + 1);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
++    else if(klen == 15 && !strncmp(p, "initial_pn_len2", 15)) {
++      if(vlen == 2 && !strncmp(eq + 1, "on", 2))
++        ctx->fp_initial_pn_len2 = 1;
++      else if(vlen == 3 && !strncmp(eq + 1, "off", 3))
++        ctx->fp_initial_pn_len2 = 0;
++      else {
++        failf(data, "invalid initial_pn_len2 value: '%.*s'",
++              (int)vlen, eq + 1);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
++    else if(klen == 8 && !strncmp(p, "coalesce", 8)) {
++      if(vlen == 2 && !strncmp(eq + 1, "on", 2))
++        ctx->fp_no_coalesce = 0;
++      else if(vlen == 3 && !strncmp(eq + 1, "off", 3))
++        ctx->fp_no_coalesce = 1;
++      else {
++        failf(data, "invalid coalesce value: '%.*s'", (int)vlen, eq + 1);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
++    else if(klen == 5 && !strncmp(p, "pmtud", 5)) {
++      if(vlen == 2 && !strncmp(eq + 1, "on", 2))
++        ctx->fp_no_pmtud = 0;
++      else if(vlen == 3 && !strncmp(eq + 1, "off", 3))
++        ctx->fp_no_pmtud = 1;
++      else {
++        failf(data, "invalid pmtud value: '%.*s'", (int)vlen, eq + 1);
++        return CURLE_BAD_FUNCTION_ARGUMENT;
++      }
++    }
 +    else {
 +      failf(data, "unknown CURLOPT_HTTP3_FP_H3 key: '%.*s'", (int)klen, p);
 +      return CURLE_BAD_FUNCTION_ARGUMENT;
@@ -1911,9 +1970,14 @@ index 7d681e5..b5e2334 100644
 +      break;
 +    p = sep + 1;
 +  }
-+  infof(data, "HTTP/3 fp h3: ctrl_grease=%s qpack_streams=%s priority='%s'",
++  infof(data, "HTTP/3 fp h3: ctrl_grease=%s qpack_streams=%s priority='%s' "
++        "min_pkt_len=%s initial_pn_len2=%s coalesce=%s pmtud=%s",
 +        ctx->fp_ctrl_grease ? "on" : "off",
-+        ctx->fp_qpack_streams ? "on" : "off", ctx->fp_priority);
++        ctx->fp_qpack_streams ? "on" : "off", ctx->fp_priority,
++        ctx->fp_minimal_pkt_len ? "on" : "off",
++        ctx->fp_initial_pn_len2 ? "on" : "off",
++        ctx->fp_no_coalesce ? "off" : "on",
++        ctx->fp_no_pmtud ? "off" : "on");
 +  return CURLE_OK;
 +}
 +
@@ -2303,7 +2367,7 @@ index 7d681e5..b5e2334 100644
  {
    ngtcp2_settings *s = &ctx->settings;
    ngtcp2_transport_params *t = &ctx->transport_params;
-@@ -342,7 +1044,20 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
+@@ -342,7 +1103,23 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
    s->log_printf = NULL;
  #endif
  
@@ -2318,6 +2382,9 @@ index 7d681e5..b5e2334 100644
 +  if(ctx->socks5_udp_relay)
 +    s->max_tx_udp_payload_size = 1280;
 +
++  if(ctx->fp_no_pmtud)
++    s->no_pmtud = 1;
++
 +  /* Chrome numbers its first Initial packet 1 and fingerprint checkers
 +     report it; ngtcp2 defaults to 0. */
 +  s->initial_pkt_num = (uint32_t)data->set.http3_fp_initial_pkt_num;
@@ -2325,7 +2392,7 @@ index 7d681e5..b5e2334 100644
    s->initial_ts = pktx->ts;
    s->handshake_timeout = QUIC_HANDSHAKE_TIMEOUT;
    s->max_window = 100 * ctx->max_stream_window;
-@@ -358,6 +1073,7 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
+@@ -358,6 +1135,7 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
    if(ctx->qlogfd != -1) {
      s->qlog_write = qlog_callback;
    }
@@ -2333,7 +2400,7 @@ index 7d681e5..b5e2334 100644
  }
  
  #ifdef USE_OPENSSL
-@@ -421,6 +1137,19 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -421,6 +1199,19 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
  
    SSL_CTX_set_default_verify_paths(ssl_ctx);
  
@@ -2353,7 +2420,7 @@ index 7d681e5..b5e2334 100644
    {
      const char *curves = conn->ssl_config.curves ?
        conn->ssl_config.curves : QUIC_GROUPS;
-@@ -448,6 +1177,15 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -448,6 +1239,15 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
      SSL_CTX_set_keylog_callback(ssl_ctx, keylog_callback);
    }
  
@@ -2369,7 +2436,7 @@ index 7d681e5..b5e2334 100644
    /* OpenSSL always tries to verify the peer, this only says whether it should
     * fail to connect if the verification fails, or if it should continue
     * anyway. In the latter case the result of the verification is checked with
-@@ -455,6 +1193,207 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -455,6 +1255,207 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
    SSL_CTX_set_verify(ssl_ctx, conn->ssl_config.verifypeer ?
                       SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
  
@@ -2577,7 +2644,7 @@ index 7d681e5..b5e2334 100644
    /* give application a chance to interfere with SSL set up. */
    if(data->set.ssl.fsslctx) {
      /* When a user callback is installed to modify the SSL_CTX,
-@@ -523,8 +1462,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -523,8 +1524,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    SSL_set_connect_state(ctx->ssl);
    SSL_set_quic_use_legacy_codepoint(ctx->ssl, 0);
  
@@ -2588,7 +2655,7 @@ index 7d681e5..b5e2334 100644
    if(alpn)
      SSL_set_alpn_protos(ctx->ssl, alpn, (int)alpnlen);
  
-@@ -588,13 +1527,11 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -588,13 +1589,11 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    }
  
    /* strip the first byte (the length) from NGHTTP3_ALPN_H3 */
@@ -2605,7 +2672,7 @@ index 7d681e5..b5e2334 100644
    return CURLE_OK;
  }
  #elif defined(USE_WOLFSSL)
-@@ -718,8 +1655,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -718,8 +1717,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    wolfSSL_set_connect_state(ctx->ssl);
    wolfSSL_set_quic_use_legacy_codepoint(ctx->ssl, 0);
  
@@ -2616,7 +2683,7 @@ index 7d681e5..b5e2334 100644
    if(alpn)
      wolfSSL_set_alpn_protos(ctx->ssl, alpn, (int)alpnlen);
  
-@@ -1084,7 +2021,23 @@ static int cf_ngtcp2_get_select_socks(struct Curl_cfilter *cf,
+@@ -1084,7 +2083,23 @@ static int cf_ngtcp2_get_select_socks(struct Curl_cfilter *cf,
    struct cf_call_data save;
  
    CF_DATA_SAVE(save, cf, data);
@@ -2640,7 +2707,7 @@ index 7d681e5..b5e2334 100644
  
    /* in HTTP/3 we can always get a frame, so check read */
    rv |= GETSOCK_READSOCK(0);
-@@ -1378,11 +2331,41 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
+@@ -1378,11 +2393,41 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
    int rc;
    int64_t ctrl_stream_id, qpack_enc_stream_id, qpack_dec_stream_id;
  
@@ -2683,7 +2750,7 @@ index 7d681e5..b5e2334 100644
  
    rc = nghttp3_conn_client_new(&ctx->h3conn,
                                 &ngh3_callbacks,
-@@ -1406,23 +2389,25 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
+@@ -1406,23 +2451,25 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
      goto fail;
    }
  
@@ -2724,7 +2791,7 @@ index 7d681e5..b5e2334 100644
    }
  
    return CURLE_OK;
-@@ -1760,6 +2745,18 @@ static ssize_t h3_stream_open(struct Curl_cfilter *cf,
+@@ -1760,6 +2807,18 @@ static ssize_t h3_stream_open(struct Curl_cfilter *cf,
      goto out;
    }
  
@@ -2743,7 +2810,7 @@ index 7d681e5..b5e2334 100644
    if(Curl_trc_is_verbose(data)) {
      infof(data, "[HTTP/3] [%" PRId64 "] OPENED stream for %s",
            stream->id, data->state.url);
-@@ -2347,6 +3344,8 @@ static void cf_ngtcp2_ctx_clear(struct cf_ngtcp2_ctx *ctx)
+@@ -2347,6 +3406,8 @@ static void cf_ngtcp2_ctx_clear(struct cf_ngtcp2_ctx *ctx)
  
    memset(ctx, 0, sizeof(*ctx));
    ctx->qlogfd = -1;
@@ -2752,7 +2819,7 @@ index 7d681e5..b5e2334 100644
    ctx->call_data = save;
  }
  
-@@ -2372,6 +3371,13 @@ static void cf_ngtcp2_close(struct Curl_cfilter *cf, struct Curl_easy *data)
+@@ -2372,6 +3433,13 @@ static void cf_ngtcp2_close(struct Curl_cfilter *cf, struct Curl_easy *data)
              SOCKERRNO == EINTR);
      }
  
@@ -2766,7 +2833,7 @@ index 7d681e5..b5e2334 100644
      cf_ngtcp2_ctx_clear(ctx);
    }
  
-@@ -2387,6 +3393,8 @@ static void cf_ngtcp2_destroy(struct Curl_cfilter *cf, struct Curl_easy *data)
+@@ -2387,6 +3455,8 @@ static void cf_ngtcp2_destroy(struct Curl_cfilter *cf, struct Curl_easy *data)
    CF_DATA_SAVE(save, cf, data);
    CURL_TRC_CF(data, cf, "destroy");
    if(ctx) {
@@ -2775,7 +2842,7 @@ index 7d681e5..b5e2334 100644
      cf_ngtcp2_ctx_clear(ctx);
      free(ctx);
    }
-@@ -2432,19 +3440,36 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2432,19 +3502,36 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    if(result)
      return result;
  
@@ -2792,23 +2859,23 @@ index 7d681e5..b5e2334 100644
 +  if(result)
 +    return result;
 +  result = quic_fp_parse_settings(ctx, data);
-   if(result)
-     return result;
- 
--  ctx->scid.datalen = NGTCP2_MAX_CIDLEN;
--  result = Curl_rand(data, ctx->scid.data, NGTCP2_MAX_CIDLEN);
++  if(result)
++    return result;
++
 +  ctx->dcid.datalen = ctx->fp_dcid_len;
 +  result = Curl_rand(data, ctx->dcid.data, ctx->fp_dcid_len);
    if(result)
      return result;
  
--  (void)Curl_qlogdir(data, ctx->scid.data, NGTCP2_MAX_CIDLEN, &qfd);
+-  ctx->scid.datalen = NGTCP2_MAX_CIDLEN;
+-  result = Curl_rand(data, ctx->scid.data, NGTCP2_MAX_CIDLEN);
 +  ctx->scid.datalen = ctx->fp_scid_len;
 +  if(ctx->fp_scid_len)
 +    result = Curl_rand(data, ctx->scid.data, ctx->fp_scid_len);
-+  if(result)
-+    return result;
-+
+   if(result)
+     return result;
+ 
+-  (void)Curl_qlogdir(data, ctx->scid.data, NGTCP2_MAX_CIDLEN, &qfd);
 +  (void)Curl_qlogdir(data, ctx->scid.data, ctx->fp_scid_len, &qfd);
    ctx->qlogfd = qfd; /* -1 if failure above */
 -  quic_settings(ctx, data, pktx);
@@ -2818,7 +2885,7 @@ index 7d681e5..b5e2334 100644
  
    result = vquic_ctx_init(&ctx->q);
    if(result)
-@@ -2474,6 +3499,42 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2474,6 +3561,66 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    if(rc)
      return CURLE_QUIC_CONNECT_ERROR;
  
@@ -2858,10 +2925,34 @@ index 7d681e5..b5e2334 100644
 +    }
 +  }
 +
++  if(ctx->fp_minimal_pkt_len) {
++    rc = ngtcp2_conn_set_fp_minimal_pkt_len(ctx->qconn, 1);
++    if(rc) {
++      failf(data, "failed to enable minimal packet length encoding");
++      return CURLE_QUIC_CONNECT_ERROR;
++    }
++  }
++
++  if(ctx->fp_initial_pn_len2) {
++    rc = ngtcp2_conn_set_fp_initial_pn_len2(ctx->qconn, 1);
++    if(rc) {
++      failf(data, "failed to enable 2-byte initial packet number length");
++      return CURLE_QUIC_CONNECT_ERROR;
++    }
++  }
++
++  if(ctx->fp_no_coalesce) {
++    rc = ngtcp2_conn_set_fp_no_coalesce(ctx->qconn, 1);
++    if(rc) {
++      failf(data, "failed to disable packet coalescing");
++      return CURLE_QUIC_CONNECT_ERROR;
++    }
++  }
++
  #ifdef USE_GNUTLS
    ngtcp2_conn_set_tls_native_handle(ctx->qconn, ctx->gtls->session);
  #else
-@@ -2488,6 +3549,13 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2488,6 +3635,13 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    return CURLE_OK;
  }
  
@@ -2875,7 +2966,7 @@ index 7d681e5..b5e2334 100644
  static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
                                    struct Curl_easy *data,
                                    bool blocking, bool *done)
-@@ -2503,19 +3571,63 @@ static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
+@@ -2503,19 +3657,63 @@ static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
      return CURLE_OK;
    }
  
@@ -2946,7 +3037,7 @@ index 7d681e5..b5e2334 100644
    if(ctx->reconnect_at.tv_sec && Curl_timediff(now, ctx->reconnect_at) < 0) {
      /* Not time yet to attempt the next connect */
      CURL_TRC_CF(data, cf, "waiting for reconnect time");
-@@ -2570,6 +3682,13 @@ out:
+@@ -2570,6 +3768,13 @@ out:
  
      CURL_TRC_CF(data, cf, "connect, remote closed, reconnect after %dms",
                  reconn_delay_ms);
@@ -2960,7 +3051,7 @@ index 7d681e5..b5e2334 100644
      Curl_conn_cf_close(cf->next, data);
      cf_ngtcp2_ctx_clear(ctx);
      result = Curl_conn_cf_connect(cf->next, data, FALSE, done);
-@@ -2587,8 +3706,9 @@ out:
+@@ -2587,8 +3792,9 @@ out:
      const char *r_ip = NULL;
      int r_port = 0;
  
@@ -2972,7 +3063,7 @@ index 7d681e5..b5e2334 100644
      infof(data, "QUIC connect to %s port %u failed: %s",
            r_ip, r_port, curl_easy_strerror(result));
    }
-@@ -2696,6 +3816,129 @@ struct Curl_cftype Curl_cft_http3 = {
+@@ -2696,6 +3902,129 @@ struct Curl_cftype Curl_cft_http3 = {
    cf_ngtcp2_query,
  };
  
@@ -3102,7 +3193,7 @@ index 7d681e5..b5e2334 100644
  CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
                                 struct Curl_easy *data,
                                 struct connectdata *conn,
-@@ -2704,6 +3947,7 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
+@@ -2704,6 +4033,7 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
    struct cf_ngtcp2_ctx *ctx = NULL;
    struct Curl_cfilter *cf = NULL, *udp_cf = NULL;
    CURLcode result;
@@ -3110,7 +3201,7 @@ index 7d681e5..b5e2334 100644
  
    (void)data;
    ctx = calloc(sizeof(*ctx), 1);
-@@ -2713,12 +3957,28 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
+@@ -2713,12 +4043,28 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
    }
    ctx->qlogfd = -1;
    cf_ngtcp2_ctx_clear(ctx);
@@ -3140,7 +3231,7 @@ index 7d681e5..b5e2334 100644
    if(result)
      goto out;
  
-@@ -2732,6 +3992,8 @@ out:
+@@ -2732,6 +4078,8 @@ out:
    if(result) {
      if(udp_cf)
        Curl_conn_cf_discard_sub(cf, udp_cf, data, TRUE);
