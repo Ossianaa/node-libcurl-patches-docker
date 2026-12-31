@@ -200,7 +200,7 @@ index 9bc9a7b..790eed0 100644
   * @function
   *
 diff --git a/lib/ngtcp2_conn.c b/lib/ngtcp2_conn.c
-index 12cca44..c1af49e 100644
+index 12cca44..0fb89bb 100644
 --- a/lib/ngtcp2_conn.c
 +++ b/lib/ngtcp2_conn.c
 @@ -1172,6 +1172,45 @@ static void conn_update_skip_pkt(ngtcp2_conn *conn, ngtcp2_pktns *pktns) {
@@ -336,7 +336,7 @@ index 12cca44..c1af49e 100644
  static size_t conn_min_pktlen(const ngtcp2_conn *conn);
  
  /*
-@@ -2529,12 +2609,14 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+@@ -2529,12 +2609,16 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
    ngtcp2_rtb_entry *rtbent;
    ngtcp2_pktns *pktns;
    size_t left;
@@ -348,10 +348,12 @@ index 12cca44..c1af49e 100644
    int padded = 0;
    int hd_logged = 0;
 +  int fp_ping_written = 0;
++  int ack_only_hs = 0;
++  int crypto_written = 0;
    uint64_t crypto_offset;
    ngtcp2_ssize num_reclaimed;
    uint32_t version;
-@@ -2576,9 +2658,20 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+@@ -2576,9 +2660,20 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
    cc.encrypt = conn->callbacks.encrypt;
    cc.hp_mask = conn->callbacks.hp_mask;
  
@@ -364,8 +366,8 @@ index 12cca44..c1af49e 100644
 +
 +  if ((conn->flags & NGTCP2_CONN_FLAG_FP_INITIAL_PN_LEN2) && !conn->server &&
 +      type == NGTCP2_PKT_INITIAL &&
-+      pktns->tx.last_pkt_num + 1 >
-+        (int64_t)conn->local.settings.initial_pkt_num) {
++      pktns->tx.last_pkt_num + 1 ==
++        (int64_t)conn->local.settings.initial_pkt_num + 1) {
 +    pkt_numlen = 2;
 +  }
 +
@@ -375,7 +377,7 @@ index 12cca44..c1af49e 100644
  
    if (!conn->server && type == NGTCP2_PKT_INITIAL &&
        conn->local.settings.tokenlen) {
-@@ -2587,6 +2680,8 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+@@ -2587,6 +2682,8 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
    }
  
    ngtcp2_ppe_init(&ppe, dest, destlen, dgram_offset, &cc);
@@ -384,7 +386,28 @@ index 12cca44..c1af49e 100644
  
    rv = ngtcp2_ppe_encode_hd(&ppe, &hd);
    if (rv != 0) {
-@@ -2650,6 +2745,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+@@ -2605,6 +2702,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+       ngtcp2_acktr_commit_ack(&pktns->acktr);
+       ngtcp2_acktr_add_ack(&pktns->acktr, hd.pkt_num, lfr.ack.largest_ack);
+       pkt_empty = 0;
++      ack_only_hs = 1;
+     }
+   }
+ 
+@@ -2614,6 +2712,12 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+       destlen >= NGTCP2_MAX_UDP_PAYLOAD_SIZE) {
+   build_pkt:
+     for (; !ngtcp2_strm_streamfrq_empty(&pktns->crypto.strm);) {
++      if (ack_only_hs && type == NGTCP2_PKT_HANDSHAKE && !conn->server &&
++          (conn->flags & NGTCP2_CONN_FLAG_FP_NO_COALESCE)) {
++        /* Chrome sends the Handshake ACK as its own packet before the
++           client Finished CRYPTO packet. */
++        break;
++      }
+       crypto_offset = ngtcp2_strm_streamfrq_unacked_offset(&pktns->crypto.strm);
+       if (crypto_offset == (uint64_t)-1) {
+         ngtcp2_strm_streamfrq_clear(&pktns->crypto.strm);
+@@ -2650,6 +2754,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
            if (data[i].base == NULL) {
              if (data[i].len == 0) {
                lfr.ping.type = NGTCP2_FRAME_PING;
@@ -392,9 +415,11 @@ index 12cca44..c1af49e 100644
              } else {
                lfr.padding = (ngtcp2_padding){
                  .type = NGTCP2_FRAME_PADDING,
-@@ -2673,6 +2769,12 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+@@ -2672,7 +2777,14 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+         }
  
          conn->frame_counts.crypto += (size_t)datacnt;
++        if(datacnt) crypto_written = 1;
        } else {
 +        if (type == NGTCP2_PKT_INITIAL &&
 +            (conn->flags & NGTCP2_CONN_FLAG_FP_INITIAL_PING) && left > 1) {
@@ -405,12 +430,20 @@ index 12cca44..c1af49e 100644
          left = ngtcp2_pkt_crypto_max_datalen(crypto_offset, left, left);
          if (left == (size_t)-1) {
            break;
-@@ -2783,6 +2885,18 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+@@ -2697,6 +2809,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+         }
+ 
+         ++conn->frame_counts.crypto;
++        crypto_written = 1;
+       }
+ 
+       *pfrc = nfrc;
+@@ -2783,14 +2896,28 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
      return 0;
    }
  
 +  if (!fp_ping_written && type == NGTCP2_PKT_INITIAL &&
-+      (conn->flags & NGTCP2_CONN_FLAG_FP_INITIAL_PING)) {
++      (conn->flags & NGTCP2_CONN_FLAG_FP_INITIAL_PING) && crypto_written) {
 +    lfr.ping.type = NGTCP2_FRAME_PING;
 +
 +    rv = conn_ppe_write_frame_hd_log(conn, &ppe, &hd_logged, &hd, &lfr);
@@ -424,16 +457,19 @@ index 12cca44..c1af49e 100644
    /* If we cannot write another packet, then we need to add padding to
       Initial here. */
    if (conn_should_pad_pkt(
-@@ -2790,7 +2904,7 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+         conn, type, ngtcp2_ppe_left(&ppe), write_datalen,
          (rtb_entry_flags & NGTCP2_RTB_ENTRY_FLAG_ACK_ELICITING) != 0,
-         require_padding)) {
+-        require_padding)) {
++        require_padding) ||
++      (type == NGTCP2_PKT_INITIAL && !conn->server && !pkt_empty &&
++       conn_fp_initial_dgram_size(conn))) {
      lfr.padding.type = NGTCP2_FRAME_PADDING;
 -    lfr.padding.len = conn_dgram_padding(conn, &ppe);
 +    lfr.padding.len = conn_dgram_padding_type(conn, &ppe, type);
    } else if (pkt_empty) {
      return 0;
    } else {
-@@ -2864,6 +2978,8 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
+@@ -2864,6 +2991,8 @@ conn_write_handshake_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi, uint8_t *dest,
  
    ++pktns->tx.last_pkt_num;
  
@@ -442,25 +478,7 @@ index 12cca44..c1af49e 100644
    return spktlen;
  }
  
-@@ -3152,11 +3268,14 @@ static ngtcp2_ssize conn_write_handshake_pkts(ngtcp2_conn *conn,
-      after writing the first Handshake packet.
-    */
-   if (!conn->server && conn->hs_pktns->crypto.tx.ckm && conn->in_pktns &&
--      !ngtcp2_acktr_require_active_ack(&conn->in_pktns->acktr,
--                                       /* max_ack_delay = */ 0, ts) &&
-+      ((conn->flags & NGTCP2_CONN_FLAG_FP_NO_COALESCE) ||
-+       !ngtcp2_acktr_require_active_ack(&conn->in_pktns->acktr,
-+                                        /* max_ack_delay = */ 0, ts)) &&
-       (ngtcp2_acktr_require_active_ack(&conn->hs_pktns->acktr,
-                                        /* max_ack_delay = */ 0, ts) ||
--       conn->hs_pktns->rtb.probe_pkt_left)) {
-+       conn->hs_pktns->rtb.probe_pkt_left ||
-+       ((conn->flags & NGTCP2_CONN_FLAG_FP_NO_COALESCE) &&
-+        !ngtcp2_strm_streamfrq_empty(&conn->hs_pktns->crypto.strm)))) {
-     /* Discard Initial state here so that Handshake packet is not
-        padded. */
-     ngtcp2_conn_discard_initial_state(conn, ts);
-@@ -3203,6 +3322,10 @@ static ngtcp2_ssize conn_write_handshake_pkts(ngtcp2_conn *conn,
+@@ -3203,6 +3332,10 @@ static ngtcp2_ssize conn_write_handshake_pkts(ngtcp2_conn *conn,
      }
    }
  
@@ -471,7 +489,15 @@ index 12cca44..c1af49e 100644
    nwrite =
      conn_write_handshake_pkt(conn, pi, dest, destlen, (size_t)res,
                               NGTCP2_PKT_HANDSHAKE, wflags, write_datalen, ts);
-@@ -3694,6 +3817,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+@@ -3552,6 +3685,7 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+   uint64_t wdatalen;
+   int send_stream = 0;
+   int stream_blocked = 0;
++  int omit_len = 0;
+   int send_datagram = 0;
+   ngtcp2_pktns *pktns = &conn->pktns;
+   size_t left;
+@@ -3694,6 +3828,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
          nfrc->fr.max_data.max_data;
      }
  
@@ -480,7 +506,7 @@ index 12cca44..c1af49e 100644
      rv = conn_handle_skip_pkt(conn, pktns, ts);
      if (rv != 0) {
        return rv;
-@@ -3704,6 +3829,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+@@ -3704,6 +3840,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
                         pktns_select_pkt_numlen(pktns), version);
  
      ngtcp2_ppe_init(ppe, dest, destlen, dgram_offset, cc);
@@ -489,7 +515,79 @@ index 12cca44..c1af49e 100644
  
      rv = ngtcp2_ppe_encode_hd(ppe, hd);
      if (rv != 0) {
-@@ -4618,6 +4745,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+@@ -4248,13 +4386,55 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+ 
+   left = ngtcp2_ppe_left(ppe);
+ 
+-  if (*pfrc == NULL && send_stream && ngtcp2_pq_empty(&conn->tx.strmq) &&
+-      (wdatalen = ngtcp2_pkt_stream_max_datalen(
+-         vmsg->stream.strm->stream_id, vmsg->stream.strm->tx.offset, ndatalen,
+-         left)) != (size_t)-1 &&
+-      (wdatalen == ndatalen || wdatalen >= NGTCP2_MIN_STREAM_DATALEN) &&
+-      (wdatalen || datalen == 0)) {
+-    ndatalen = wdatalen;
++  omit_len = type == NGTCP2_PKT_1RTT && !conn->server &&
++             (conn->flags & NGTCP2_CONN_FLAG_FP_NO_COALESCE) &&
++             vmsg && vmsg->type == NGTCP2_VMSG_TYPE_STREAM &&
++             (vmsg->stream.strm->stream_id % 4) == 0 &&
++             !stream_blocked &&
++             !conn_should_send_data_blocked(conn) &&
++             !strm_should_send_stream_data_blocked(vmsg->stream.strm);
++
++    if (*pfrc == NULL && send_stream && ngtcp2_pq_empty(&conn->tx.strmq)) {
++      size_t stream_left = left;
++
++      /* Chrome leaves 6 bytes unused in the first request stream
++         packet when another stream frame (e.g. the control stream
++         PRIORITY_UPDATE remainder) shares the same 1-RTT datagram,
++         making it a 1244-byte UDP payload instead of 1250. */
++      if (type == NGTCP2_PKT_1RTT && !conn->server && !pkt_empty &&
++          omit_len && vmsg->stream.strm->tx.offset == 0 &&
++          stream_left > 6) {
++        stream_left -= 6;
++      }
++
++      if (omit_len) {
++        size_t hlen = 1 +
++          ngtcp2_put_uvarintlen((uint64_t)vmsg->stream.strm->stream_id);
++        if (vmsg->stream.strm->tx.offset) {
++          hlen += ngtcp2_put_uvarintlen(vmsg->stream.strm->tx.offset);
++        }
++        wdatalen = stream_left > hlen ? (uint64_t)(stream_left - hlen)
++                                      : (size_t)-1;
++        if (wdatalen != (size_t)-1 && wdatalen > ndatalen) {
++          wdatalen = (size_t)ndatalen;
++        }
++      }
++      else {
++        wdatalen = ngtcp2_pkt_stream_max_datalen(
++          vmsg->stream.strm->stream_id, vmsg->stream.strm->tx.offset,
++          ndatalen, stream_left);
++      }
++    }
++    else {
++      wdatalen = (size_t)-1;
++    }
++
++    if (*pfrc == NULL && send_stream && ngtcp2_pq_empty(&conn->tx.strmq) &&
++        wdatalen != (size_t)-1 &&
++        (wdatalen == (uint64_t)ndatalen ||
++         wdatalen >= NGTCP2_MIN_STREAM_DATALEN) &&
++        (wdatalen || datalen == 0)) {
++      ndatalen = wdatalen;
+     datacnt = ngtcp2_vec_copy_at_most(data, NGTCP2_MAX_STREAM_DATACNT,
+                                       vmsg->stream.data, vmsg->stream.datacnt,
+                                       (size_t)ndatalen);
+@@ -4270,7 +4450,7 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
+     }
+ 
+     nfrc->fr.stream.type = NGTCP2_FRAME_STREAM;
+-    nfrc->fr.stream.flags = 0;
++    nfrc->fr.stream.flags = omit_len ? NGTCP2_STREAM_OMIT_LEN_BIT : 0;
+     nfrc->fr.stream.fin = 0;
+     nfrc->fr.stream.stream_id = vmsg->stream.strm->stream_id;
+     nfrc->fr.stream.offset = vmsg->stream.strm->tx.offset;
+@@ -4618,6 +4798,8 @@ static ngtcp2_ssize conn_write_pkt(ngtcp2_conn *conn, ngtcp2_pkt_info *pi,
  
    ++pktns->tx.last_pkt_num;
  
@@ -498,7 +596,7 @@ index 12cca44..c1af49e 100644
    return nwrite;
  }
  
-@@ -4687,11 +4816,15 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
+@@ -4687,11 +4869,15 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
    cc.encrypt = conn->callbacks.encrypt;
    cc.hp_mask = conn->callbacks.hp_mask;
  
@@ -514,7 +612,7 @@ index 12cca44..c1af49e 100644
  
    rv = ngtcp2_ppe_encode_hd(&ppe, &hd);
    if (rv != 0) {
-@@ -4712,13 +4845,13 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
+@@ -4712,13 +4898,13 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
    if (flags & NGTCP2_WRITE_PKT_FLAG_REQUIRE_PADDING_FULL) {
      lfr.padding.len = ngtcp2_ppe_dgram_padding_size(&ppe, destlen);
    } else if (flags & NGTCP2_WRITE_PKT_FLAG_REQUIRE_PADDING) {
@@ -530,7 +628,7 @@ index 12cca44..c1af49e 100644
        } else {
          lfr.padding.len = 0;
        }
-@@ -4831,6 +4964,8 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
+@@ -4831,6 +5017,8 @@ ngtcp2_ssize ngtcp2_conn_write_single_frame_pkt(
  
    ++pktns->tx.last_pkt_num;
  
@@ -539,7 +637,7 @@ index 12cca44..c1af49e 100644
    return nwrite;
  }
  
-@@ -4986,6 +5121,8 @@ static int conn_start_pmtud(ngtcp2_conn *conn) {
+@@ -4986,6 +5174,8 @@ static int conn_start_pmtud(ngtcp2_conn *conn) {
      (size_t)ngtcp2_min(conn->remote.transport_params->max_udp_payload_size,
                         (uint64_t)conn->local.settings.max_tx_udp_payload_size);
  
@@ -548,7 +646,7 @@ index 12cca44..c1af49e 100644
    rv =
      ngtcp2_pmtud_new(&conn->pmtud, conn->dcid.current.max_udp_payload_size,
                       hard_max_udp_payload_size, conn->pktns.tx.last_pkt_num + 1,
-@@ -5151,7 +5288,19 @@ static size_t conn_shape_udp_payload(const ngtcp2_conn *conn,
+@@ -5151,7 +5341,19 @@ static size_t conn_shape_udp_payload(const ngtcp2_conn *conn,
      return payloadlen;
    }
  
@@ -569,7 +667,7 @@ index 12cca44..c1af49e 100644
  }
  
  static void conn_reset_congestion_state(ngtcp2_conn *conn, ngtcp2_tstamp ts);
-@@ -6112,9 +6261,12 @@ static void conn_reset_congestion_state(ngtcp2_conn *conn, ngtcp2_tstamp ts) {
+@@ -6112,9 +6314,12 @@ static void conn_reset_congestion_state(ngtcp2_conn *conn, ngtcp2_tstamp ts) {
    }
  
    if (conn->hs_pktns) {
@@ -582,7 +680,7 @@ index 12cca44..c1af49e 100644
    ngtcp2_rtb_reset_cc_state(&conn->pktns.rtb, conn->pktns.tx.last_pkt_num + 1);
    ngtcp2_rst_reset(&conn->rst);
  
-@@ -8815,6 +8967,8 @@ static void conn_rotate_keys(ngtcp2_conn *conn, int64_t pkt_num,
+@@ -8815,6 +9020,8 @@ static void conn_rotate_keys(ngtcp2_conn *conn, int64_t pkt_num,
    assert(!conn->crypto.key_update.old_rx_ckm);
    assert(!(conn->flags & NGTCP2_CONN_FLAG_PPE_PENDING));
  
@@ -591,7 +689,7 @@ index 12cca44..c1af49e 100644
    conn->crypto.key_update.old_rx_ckm = pktns->crypto.rx.ckm;
  
    pktns->crypto.rx.ckm = conn->crypto.key_update.new_rx_ckm;
-@@ -10485,6 +10639,11 @@ static int conn_check_pkt_num_exhausted(const ngtcp2_conn *conn) {
+@@ -10485,6 +10692,11 @@ static int conn_check_pkt_num_exhausted(const ngtcp2_conn *conn) {
    const ngtcp2_pktns *in_pktns = conn->in_pktns;
    const ngtcp2_pktns *hs_pktns = conn->hs_pktns;
  
@@ -603,7 +701,7 @@ index 12cca44..c1af49e 100644
    return (in_pktns && in_pktns->tx.last_pkt_num == NGTCP2_MAX_PKT_NUM) ||
           (hs_pktns && hs_pktns->tx.last_pkt_num == NGTCP2_MAX_PKT_NUM) ||
           conn->pktns.tx.last_pkt_num == NGTCP2_MAX_PKT_NUM;
-@@ -12004,6 +12163,94 @@ ngtcp2_conn_get_local_transport_params2(const ngtcp2_conn *conn) {
+@@ -12004,6 +12216,94 @@ ngtcp2_conn_get_local_transport_params2(const ngtcp2_conn *conn) {
    return &conn->local.transport_params;
  }
  
@@ -698,7 +796,7 @@ index 12cca44..c1af49e 100644
  ngtcp2_ssize ngtcp2_conn_encode_local_transport_params(ngtcp2_conn *conn,
                                                         uint8_t *dest,
                                                         size_t destlen) {
-@@ -12013,10 +12260,220 @@ ngtcp2_ssize ngtcp2_conn_encode_local_transport_params(ngtcp2_conn *conn,
+@@ -12013,10 +12313,220 @@ ngtcp2_ssize ngtcp2_conn_encode_local_transport_params(ngtcp2_conn *conn,
  ngtcp2_ssize ngtcp2_conn_encode_local_transport_params2(const ngtcp2_conn *conn,
                                                          uint8_t *dest,
                                                          size_t destlen) {
@@ -919,7 +1017,7 @@ index 12cca44..c1af49e 100644
  int ngtcp2_conn_open_bidi_stream(ngtcp2_conn *conn, int64_t *pstream_id,
                                   void *stream_user_data) {
    int rv;
-@@ -12333,6 +12790,10 @@ ngtcp2_ssize ngtcp2_conn_write_vmsg(ngtcp2_conn *conn, ngtcp2_path *path,
+@@ -12333,6 +12843,10 @@ ngtcp2_ssize ngtcp2_conn_write_vmsg(ngtcp2_conn *conn, ngtcp2_path *path,
        return nwrite;
      }
  
@@ -930,6 +1028,22 @@ index 12cca44..c1af49e 100644
      if (nwrite) {
        assert(dest[0] & NGTCP2_HEADER_FORM_BIT);
        assert(conn->negotiated_version);
+@@ -12558,6 +13072,15 @@ ngtcp2_ssize ngtcp2_conn_write_vmsg(ngtcp2_conn *conn, ngtcp2_path *path,
+         dest += nwrite;
+         destlen -= (size_t)nwrite;
+ 
++        /* With Chrome-style packet layout, send a Handshake ACK-only
++           packet (or an Initial ACK packet) as its own datagram.  Only
++           coalesce the Handshake Finished CRYPTO packet with the 1RTT
++           packet. */
++        if ((conn->flags & NGTCP2_CONN_FLAG_FP_NO_COALESCE) &&
++           !ngtcp2_strm_streamfrq_empty(&conn->hs_pktns->crypto.strm)) {
++          return res;
++        }
++
+         /* We only exceed CWND to avoid deadlock.  Do no write 1RTT
+            packet if CWND is depleted. */
+         if (conn_cwnd_is_zero(conn) && conn->pktns.rtb.probe_pkt_left == 0) {
 diff --git a/lib/ngtcp2_conn.h b/lib/ngtcp2_conn.h
 index 18af117..3dc7f85 100644
 --- a/lib/ngtcp2_conn.h
@@ -1044,7 +1158,7 @@ index ea98c9e..6eb0111 100644
      unsigned long int: ngtcp2_min_unsigned_long_int,                           \
      unsigned int: ngtcp2_min_unsigned_int,                                     \
 diff --git a/lib/ngtcp2_pkt.c b/lib/ngtcp2_pkt.c
-index d146145..4225a39 100644
+index d146145..7b1f3f0 100644
 --- a/lib/ngtcp2_pkt.c
 +++ b/lib/ngtcp2_pkt.c
 @@ -387,14 +387,15 @@ ngtcp2_ssize ngtcp2_pkt_decode_hd_short(ngtcp2_pkt_hd *dest, const uint8_t *pkt,
@@ -1081,7 +1195,39 @@ index d146145..4225a39 100644
      p = ngtcp2_put_pkt_num(p, hd->pkt_num, hd->pkt_numlen);
    }
  
-@@ -2357,7 +2365,7 @@ ngtcp2_ssize ngtcp2_pkt_encode_pseudo_retry(
+@@ -1572,7 +1580,8 @@ ngtcp2_ssize ngtcp2_pkt_encode_frame(uint8_t *out, size_t outlen,
+ ngtcp2_ssize ngtcp2_pkt_encode_stream_frame(uint8_t *out, size_t outlen,
+                                             ngtcp2_stream *fr) {
+   size_t len = 1;
+-  uint8_t flags = NGTCP2_STREAM_LEN_BIT;
++  int omit_len = (fr->flags & NGTCP2_STREAM_OMIT_LEN_BIT) != 0;
++  uint8_t flags = omit_len ? 0 : NGTCP2_STREAM_LEN_BIT;
+   uint8_t *p;
+   size_t i;
+   size_t datalen = 0;
+@@ -1592,7 +1601,9 @@ ngtcp2_ssize ngtcp2_pkt_encode_stream_frame(uint8_t *out, size_t outlen,
+     datalen += fr->data[i].len;
+   }
+ 
+-  len += ngtcp2_put_uvarintlen(datalen);
++  if (!omit_len) {
++    len += ngtcp2_put_uvarintlen(datalen);
++  }
+   len += datalen;
+ 
+   if (outlen < len) {
+@@ -1611,7 +1622,9 @@ ngtcp2_ssize ngtcp2_pkt_encode_stream_frame(uint8_t *out, size_t outlen,
+     p = ngtcp2_put_uvarint(p, fr->offset);
+   }
+ 
+-  p = ngtcp2_put_uvarint(p, datalen);
++  if (!omit_len) {
++    p = ngtcp2_put_uvarint(p, datalen);
++  }
+ 
+   for (i = 0; i < fr->datacnt; ++i) {
+     assert(fr->data[i].len);
+@@ -2357,7 +2370,7 @@ ngtcp2_ssize ngtcp2_pkt_encode_pseudo_retry(
    p = ngtcp2_cpymem(p, odcid->data, odcid->datalen);
    destlen -= (size_t)(p - dest);
  
@@ -1090,7 +1236,7 @@ index d146145..4225a39 100644
    if (nwrite < 0) {
      return nwrite;
    }
-@@ -2794,11 +2802,12 @@ int ngtcp2_pkt_find_server_name(ngtcp2_vec *server_name, const ngtcp2_vec *v) {
+@@ -2794,11 +2807,12 @@ int ngtcp2_pkt_find_server_name(ngtcp2_vec *server_name, const ngtcp2_vec *v) {
    }
  }
  
@@ -1106,7 +1252,7 @@ index d146145..4225a39 100644
      k = ngtcp2_pcg32_rand_n(pcg, (uint32_t)n + 1);
      if (k == 0) {
        /* PING */
-@@ -2823,6 +2832,34 @@ size_t ngtcp2_pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
+@@ -2823,6 +2837,34 @@ size_t ngtcp2_pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
    return datacnt;
  }
  
@@ -1142,10 +1288,21 @@ index d146145..4225a39 100644
                                uint64_t *offsets, ngtcp2_pcg32 *pcg) {
    size_t i, j;
 diff --git a/lib/ngtcp2_pkt.h b/lib/ngtcp2_pkt.h
-index b6c818d..7a238fd 100644
+index b6c818d..489824e 100644
 --- a/lib/ngtcp2_pkt.h
 +++ b/lib/ngtcp2_pkt.h
-@@ -432,7 +432,8 @@ void ngtcp2_pkt_hd_init(ngtcp2_pkt_hd *hd, uint8_t flags, uint8_t type,
+@@ -57,6 +57,10 @@
+ #define NGTCP2_STREAM_LEN_BIT 0x02U
+ #define NGTCP2_STREAM_OFF_BIT 0x04U
+ 
++/* Internal flag used for Chrome-style STREAM frames without a length
++   field when the frame fills the remainder of the packet. */
++#define NGTCP2_STREAM_OMIT_LEN_BIT 0x80U
++
+ /* NGTCP2_MIN_QUIC_PKTLEN is the minimum length of a valid QUIC
+    packet. */
+ #define NGTCP2_MIN_QUIC_PKTLEN 21
+@@ -432,7 +436,8 @@ void ngtcp2_pkt_hd_init(ngtcp2_pkt_hd *hd, uint8_t flags, uint8_t type,
   *     Buffer is too short
   */
  ngtcp2_ssize ngtcp2_pkt_encode_hd_long(uint8_t *out, size_t outlen,
@@ -1155,7 +1312,7 @@ index b6c818d..7a238fd 100644
  
  /*
   * ngtcp2_pkt_encode_hd_short encodes |hd| as QUIC short header into
-@@ -1302,6 +1303,16 @@ int ngtcp2_pkt_find_server_name(ngtcp2_vec *server_name, const ngtcp2_vec *v);
+@@ -1302,6 +1307,16 @@ int ngtcp2_pkt_find_server_name(ngtcp2_vec *server_name, const ngtcp2_vec *v);
  size_t ngtcp2_pkt_append_ping_and_padding(ngtcp2_vec *data, size_t datacnt,
                                            ngtcp2_pcg32 *pcg, size_t n);
  

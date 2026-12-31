@@ -1497,9 +1497,18 @@ index 61dad44..166cc6f 100644
      data->set.str[STRING_SSL_PINNEDPUBLICKEY];
    data->set.ssl.primary.cert_blob = data->set.blobs[BLOB_CERT];
 diff --git a/lib/urldata.h b/lib/urldata.h
-index dff26e6..17eb583 100644
+index dff26e6..6e54a21 100644
 --- a/lib/urldata.h
 +++ b/lib/urldata.h
+@@ -210,7 +210,7 @@ typedef CURLcode (*Curl_datastream)(struct Curl_easy *data,
+    libcurl able to do significantly faster uploads in some circumstances. Even
+    larger buffers can help further, but this is deemed a fair memory/speed
+    compromise. */
+-#define UPLOADBUFFER_DEFAULT 65536
++#define UPLOADBUFFER_DEFAULT 131072
+ #define UPLOADBUFFER_MAX (2*1024*1024)
+ #define UPLOADBUFFER_MIN CURL_MAX_WRITE_SIZE
+ 
 @@ -273,6 +273,7 @@ struct ssl_primary_config {
    char *clientcert;
    char *cipher_list;     /* list of ciphers to use */
@@ -1553,7 +1562,7 @@ index dff26e6..17eb583 100644
  
  struct Names {
 diff --git a/lib/vquic/curl_ngtcp2.c b/lib/vquic/curl_ngtcp2.c
-index 7d681e5..b4d601f 100644
+index 7d681e5..3f9bb09 100644
 --- a/lib/vquic/curl_ngtcp2.c
 +++ b/lib/vquic/curl_ngtcp2.c
 @@ -24,6 +24,8 @@
@@ -1629,7 +1638,15 @@ index 7d681e5..b4d601f 100644
  };
  
  /* How to access `call_data` from a cf_ngtcp2 filter */
-@@ -327,9 +363,734 @@ static void qlog_callback(void *user_data, uint32_t flags,
+@@ -191,6 +227,7 @@ struct h3_stream_ctx {
+   bool closed; /* TRUE on stream close */
+   bool reset;  /* TRUE on stream reset */
+   bool send_closed; /* stream is local closed */
++  bool defer_hdr_send; /* hold HEADERS until first body chunk arrives */
+ };
+ 
+ #define H3_STREAM_CTX(d)  ((struct h3_stream_ctx *)(((d) && (d)->req.p.http)? \
+@@ -327,9 +364,734 @@ static void qlog_callback(void *user_data, uint32_t flags,
  
  }
  
@@ -2367,7 +2384,7 @@ index 7d681e5..b4d601f 100644
  {
    ngtcp2_settings *s = &ctx->settings;
    ngtcp2_transport_params *t = &ctx->transport_params;
-@@ -342,7 +1103,23 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
+@@ -342,7 +1104,33 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
    s->log_printf = NULL;
  #endif
  
@@ -2382,8 +2399,18 @@ index 7d681e5..b4d601f 100644
 +  if(ctx->socks5_udp_relay)
 +    s->max_tx_udp_payload_size = 1280;
 +
-+  if(ctx->fp_no_pmtud)
++  if(ctx->fp_no_pmtud) {
 +    s->no_pmtud = 1;
++    /* Chrome uses 1250-byte UDP payloads for 1-RTT packets as well as
++       Initial packets, without PMTUD probes.  When PMTUD is disabled
++       and an Initial datagram target is configured, use it as the
++       fixed path UDP payload size (no payload size shaping). */
++    if(ctx->fp_initial_dgram_size >= NGTCP2_MAX_UDP_PAYLOAD_SIZE &&
++       ctx->fp_initial_dgram_size <= NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE) {
++      s->no_tx_udp_payload_size_shaping = 1;
++      s->max_tx_udp_payload_size = ctx->fp_initial_dgram_size;
++    }
++  }
 +
 +  /* Chrome numbers its first Initial packet 1 and fingerprint checkers
 +     report it; ngtcp2 defaults to 0. */
@@ -2392,7 +2419,7 @@ index 7d681e5..b4d601f 100644
    s->initial_ts = pktx->ts;
    s->handshake_timeout = QUIC_HANDSHAKE_TIMEOUT;
    s->max_window = 100 * ctx->max_stream_window;
-@@ -358,6 +1135,7 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
+@@ -358,6 +1146,7 @@ static void quic_settings(struct cf_ngtcp2_ctx *ctx,
    if(ctx->qlogfd != -1) {
      s->qlog_write = qlog_callback;
    }
@@ -2400,7 +2427,7 @@ index 7d681e5..b4d601f 100644
  }
  
  #ifdef USE_OPENSSL
-@@ -421,6 +1199,19 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -421,6 +1210,19 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
  
    SSL_CTX_set_default_verify_paths(ssl_ctx);
  
@@ -2420,7 +2447,7 @@ index 7d681e5..b4d601f 100644
    {
      const char *curves = conn->ssl_config.curves ?
        conn->ssl_config.curves : QUIC_GROUPS;
-@@ -448,6 +1239,15 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -448,6 +1250,15 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
      SSL_CTX_set_keylog_callback(ssl_ctx, keylog_callback);
    }
  
@@ -2436,7 +2463,7 @@ index 7d681e5..b4d601f 100644
    /* OpenSSL always tries to verify the peer, this only says whether it should
     * fail to connect if the verification fails, or if it should continue
     * anyway. In the latter case the result of the verification is checked with
-@@ -455,6 +1255,207 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
+@@ -455,6 +1266,207 @@ static CURLcode quic_ssl_ctx(SSL_CTX **pssl_ctx,
    SSL_CTX_set_verify(ssl_ctx, conn->ssl_config.verifypeer ?
                       SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
  
@@ -2644,7 +2671,7 @@ index 7d681e5..b4d601f 100644
    /* give application a chance to interfere with SSL set up. */
    if(data->set.ssl.fsslctx) {
      /* When a user callback is installed to modify the SSL_CTX,
-@@ -523,8 +1524,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -523,8 +1535,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    SSL_set_connect_state(ctx->ssl);
    SSL_set_quic_use_legacy_codepoint(ctx->ssl, 0);
  
@@ -2655,7 +2682,7 @@ index 7d681e5..b4d601f 100644
    if(alpn)
      SSL_set_alpn_protos(ctx->ssl, alpn, (int)alpnlen);
  
-@@ -588,13 +1589,11 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -588,13 +1600,11 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    }
  
    /* strip the first byte (the length) from NGHTTP3_ALPN_H3 */
@@ -2672,7 +2699,7 @@ index 7d681e5..b4d601f 100644
    return CURLE_OK;
  }
  #elif defined(USE_WOLFSSL)
-@@ -718,8 +1717,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
+@@ -718,8 +1728,8 @@ static CURLcode quic_init_ssl(struct Curl_cfilter *cf,
    wolfSSL_set_connect_state(ctx->ssl);
    wolfSSL_set_quic_use_legacy_codepoint(ctx->ssl, 0);
  
@@ -2683,7 +2710,7 @@ index 7d681e5..b4d601f 100644
    if(alpn)
      wolfSSL_set_alpn_protos(ctx->ssl, alpn, (int)alpnlen);
  
-@@ -1084,7 +2083,23 @@ static int cf_ngtcp2_get_select_socks(struct Curl_cfilter *cf,
+@@ -1084,7 +2094,23 @@ static int cf_ngtcp2_get_select_socks(struct Curl_cfilter *cf,
    struct cf_call_data save;
  
    CF_DATA_SAVE(save, cf, data);
@@ -2707,7 +2734,7 @@ index 7d681e5..b4d601f 100644
  
    /* in HTTP/3 we can always get a frame, so check read */
    rv |= GETSOCK_READSOCK(0);
-@@ -1378,11 +2393,41 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
+@@ -1378,11 +2404,41 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
    int rc;
    int64_t ctrl_stream_id, qpack_enc_stream_id, qpack_dec_stream_id;
  
@@ -2750,7 +2777,7 @@ index 7d681e5..b4d601f 100644
  
    rc = nghttp3_conn_client_new(&ctx->h3conn,
                                 &ngh3_callbacks,
-@@ -1406,23 +2451,25 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
+@@ -1406,23 +2462,25 @@ static int init_ngh3_conn(struct Curl_cfilter *cf)
      goto fail;
    }
  
@@ -2791,26 +2818,99 @@ index 7d681e5..b4d601f 100644
    }
  
    return CURLE_OK;
-@@ -1760,6 +2807,18 @@ static ssize_t h3_stream_open(struct Curl_cfilter *cf,
+@@ -1760,6 +2818,37 @@ static ssize_t h3_stream_open(struct Curl_cfilter *cf,
      goto out;
    }
  
-+  if(ctx->fp_priority_len) {
-+    rc = nghttp3_conn_set_client_stream_priority(
-+        ctx->h3conn, stream->id,
-+        (const uint8_t *)ctx->fp_priority, ctx->fp_priority_len);
-+    if(rc) {
-+      failf(data, "nghttp3_conn_set_client_stream_priority failed: %d", rc);
-+      *err = CURLE_SEND_ERROR;
-+      nwritten = -1;
-+      goto out;
++  {
++    const uint8_t *pi = NULL;
++    size_t pilen = 0;
++
++    /* Chrome mirrors the request's priority header in the HTTP/3
++       PRIORITY_UPDATE control frame.  Use that value when present,
++       otherwise fall back to the configured fingerprint priority. */
++    for(i = 0; i < nheader; ++i) {
++      if(nva[i].namelen == 8 &&
++         strncasecompare((const char *)nva[i].name, "priority", 8)) {
++        pi = nva[i].value;
++        pilen = nva[i].valuelen;
++        break;
++      }
++    }
++    if(!pi && ctx->fp_priority_len) {
++      pi = (const uint8_t *)ctx->fp_priority;
++      pilen = (size_t)ctx->fp_priority_len;
++    }
++    if(pilen) {
++      rc = nghttp3_conn_set_client_stream_priority(ctx->h3conn, stream->id,
++                                                   pi, pilen);
++      if(rc) {
++        failf(data, "nghttp3_conn_set_client_stream_priority failed: %d", rc);
++        *err = CURLE_SEND_ERROR;
++        nwritten = -1;
++        goto out;
++      }
 +    }
 +  }
 +
    if(Curl_trc_is_verbose(data)) {
      infof(data, "[HTTP/3] [%" PRId64 "] OPENED stream for %s",
            stream->id, data->state.url);
-@@ -2347,6 +3406,8 @@ static void cf_ngtcp2_ctx_clear(struct cf_ngtcp2_ctx *ctx)
+@@ -1806,6 +2895,13 @@ static ssize_t cf_ngtcp2_send(struct Curl_cfilter *cf, struct Curl_easy *data,
+       goto out;
+     }
+     stream = H3_STREAM_CTX(data);
++    if(stream && stream->upload_left != 0 &&
++       !Curl_bufq_len(&stream->sendbuf)) {
++      /* Chrome queues the HEADERS and the first body bytes together in
++         one QUIC packet.  Defer flushing when the request has a body
++         until the first body chunk has been added to sendbuf. */
++      stream->defer_hdr_send = TRUE;
++    }
+   }
+   else if(stream->upload_blocked_len) {
+     /* the data in `buf` has already been submitted or added to the
+@@ -1851,10 +2947,15 @@ static ssize_t cf_ngtcp2_send(struct Curl_cfilter *cf, struct Curl_easy *data,
+     (void)nghttp3_conn_resume_stream(ctx->h3conn, stream->id);
+   }
+ 
+-  result = cf_progress_egress(cf, data, &pktx);
+-  if(result) {
+-    *err = result;
+-    sent = -1;
++  if(stream && stream->defer_hdr_send && Curl_bufq_len(&stream->sendbuf)) {
++    stream->defer_hdr_send = FALSE;
++  }
++  if(!stream || !stream->defer_hdr_send) {
++    result = cf_progress_egress(cf, data, &pktx);
++    if(result) {
++      *err = result;
++      sent = -1;
++    }
+   }
+ 
+   if(stream && sent > 0 && stream->sendbuf_len_in_flight) {
+@@ -2031,6 +3132,7 @@ static ssize_t read_pkt_to_send(void *userp,
+ {
+   struct pkt_io_ctx *x = userp;
+   struct cf_ngtcp2_ctx *ctx = x->cf->ctx;
++  struct h3_stream_ctx *stream = H3_STREAM_CTX(x->data);
+   nghttp3_vec vec[16];
+   nghttp3_ssize veccnt;
+   ngtcp2_ssize ndatalen;
+@@ -2042,6 +3144,11 @@ static ssize_t read_pkt_to_send(void *userp,
+   stream_id = -1;
+   fin = 0;
+ 
++  if(stream && stream->defer_hdr_send && !Curl_bufq_len(&stream->sendbuf)) {
++    *err = CURLE_AGAIN;
++    return -1;
++  }
++
+   /* ngtcp2 may want to put several frames from different streams into
+    * this packet. `NGTCP2_WRITE_STREAM_FLAG_MORE` tells it to do so.
+    * When `NGTCP2_ERR_WRITE_MORE` is returned, we *need* to make
+@@ -2347,6 +3454,8 @@ static void cf_ngtcp2_ctx_clear(struct cf_ngtcp2_ctx *ctx)
  
    memset(ctx, 0, sizeof(*ctx));
    ctx->qlogfd = -1;
@@ -2819,7 +2919,7 @@ index 7d681e5..b4d601f 100644
    ctx->call_data = save;
  }
  
-@@ -2372,6 +3433,13 @@ static void cf_ngtcp2_close(struct Curl_cfilter *cf, struct Curl_easy *data)
+@@ -2372,6 +3481,13 @@ static void cf_ngtcp2_close(struct Curl_cfilter *cf, struct Curl_easy *data)
              SOCKERRNO == EINTR);
      }
  
@@ -2833,7 +2933,7 @@ index 7d681e5..b4d601f 100644
      cf_ngtcp2_ctx_clear(ctx);
    }
  
-@@ -2387,6 +3455,8 @@ static void cf_ngtcp2_destroy(struct Curl_cfilter *cf, struct Curl_easy *data)
+@@ -2387,6 +3503,8 @@ static void cf_ngtcp2_destroy(struct Curl_cfilter *cf, struct Curl_easy *data)
    CF_DATA_SAVE(save, cf, data);
    CURL_TRC_CF(data, cf, "destroy");
    if(ctx) {
@@ -2842,7 +2942,7 @@ index 7d681e5..b4d601f 100644
      cf_ngtcp2_ctx_clear(ctx);
      free(ctx);
    }
-@@ -2432,19 +3502,36 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2432,19 +3550,36 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    if(result)
      return result;
  
@@ -2885,7 +2985,7 @@ index 7d681e5..b4d601f 100644
  
    result = vquic_ctx_init(&ctx->q);
    if(result)
-@@ -2474,6 +3561,66 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2474,6 +3609,66 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    if(rc)
      return CURLE_QUIC_CONNECT_ERROR;
  
@@ -2952,7 +3052,7 @@ index 7d681e5..b4d601f 100644
  #ifdef USE_GNUTLS
    ngtcp2_conn_set_tls_native_handle(ctx->qconn, ctx->gtls->session);
  #else
-@@ -2488,6 +3635,13 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
+@@ -2488,6 +3683,13 @@ static CURLcode cf_connect_start(struct Curl_cfilter *cf,
    return CURLE_OK;
  }
  
@@ -2966,7 +3066,7 @@ index 7d681e5..b4d601f 100644
  static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
                                    struct Curl_easy *data,
                                    bool blocking, bool *done)
-@@ -2503,19 +3657,63 @@ static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
+@@ -2503,19 +3705,63 @@ static CURLcode cf_ngtcp2_connect(struct Curl_cfilter *cf,
      return CURLE_OK;
    }
  
@@ -3037,7 +3137,7 @@ index 7d681e5..b4d601f 100644
    if(ctx->reconnect_at.tv_sec && Curl_timediff(now, ctx->reconnect_at) < 0) {
      /* Not time yet to attempt the next connect */
      CURL_TRC_CF(data, cf, "waiting for reconnect time");
-@@ -2570,6 +3768,13 @@ out:
+@@ -2570,6 +3816,13 @@ out:
  
      CURL_TRC_CF(data, cf, "connect, remote closed, reconnect after %dms",
                  reconn_delay_ms);
@@ -3051,7 +3151,7 @@ index 7d681e5..b4d601f 100644
      Curl_conn_cf_close(cf->next, data);
      cf_ngtcp2_ctx_clear(ctx);
      result = Curl_conn_cf_connect(cf->next, data, FALSE, done);
-@@ -2587,8 +3792,9 @@ out:
+@@ -2587,8 +3840,9 @@ out:
      const char *r_ip = NULL;
      int r_port = 0;
  
@@ -3063,7 +3163,7 @@ index 7d681e5..b4d601f 100644
      infof(data, "QUIC connect to %s port %u failed: %s",
            r_ip, r_port, curl_easy_strerror(result));
    }
-@@ -2696,6 +3902,129 @@ struct Curl_cftype Curl_cft_http3 = {
+@@ -2696,6 +3950,129 @@ struct Curl_cftype Curl_cft_http3 = {
    cf_ngtcp2_query,
  };
  
@@ -3193,7 +3293,7 @@ index 7d681e5..b4d601f 100644
  CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
                                 struct Curl_easy *data,
                                 struct connectdata *conn,
-@@ -2704,6 +4033,7 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
+@@ -2704,6 +4081,7 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
    struct cf_ngtcp2_ctx *ctx = NULL;
    struct Curl_cfilter *cf = NULL, *udp_cf = NULL;
    CURLcode result;
@@ -3201,7 +3301,7 @@ index 7d681e5..b4d601f 100644
  
    (void)data;
    ctx = calloc(sizeof(*ctx), 1);
-@@ -2713,12 +4043,28 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
+@@ -2713,12 +4091,28 @@ CURLcode Curl_cf_ngtcp2_create(struct Curl_cfilter **pcf,
    }
    ctx->qlogfd = -1;
    cf_ngtcp2_ctx_clear(ctx);
@@ -3231,7 +3331,7 @@ index 7d681e5..b4d601f 100644
    if(result)
      goto out;
  
-@@ -2732,6 +4078,8 @@ out:
+@@ -2732,6 +4126,8 @@ out:
    if(result) {
      if(udp_cf)
        Curl_conn_cf_discard_sub(cf, udp_cf, data, TRUE);
@@ -3538,7 +3638,7 @@ index dbcd009..5f79bba 100644
  
  CURLcode vquic_ctx_init(struct cf_quic_ctx *qctx);
 diff --git a/lib/vtls/openssl.c b/lib/vtls/openssl.c
-index 9f9c8d1..8844f27 100644
+index 9f9c8d1..26c1b62 100644
 --- a/lib/vtls/openssl.c
 +++ b/lib/vtls/openssl.c
 @@ -32,6 +32,7 @@
@@ -3578,7 +3678,17 @@ index 9f9c8d1..8844f27 100644
  /*
   * Whether SSL_CTX_set1_curves_list is available.
   * OpenSSL: supported since 1.0.2, see
-@@ -2937,7 +2935,6 @@ static int ossl_new_session_cb(SSL *ssl, SSL_SESSION *ssl_sessionid)
+@@ -1886,6 +1884,9 @@ static void ossl_close(struct Curl_cfilter *cf, struct Curl_easy *data)
+          Read it to avoid an RST on the TCP connection. */
+       (void)SSL_read(backend->handle, buf, (int)sizeof(buf));
+       ERR_clear_error();
++      /* Chrome closes TLS connections without sending a close_notify
++         alert.  Quiet shutdown avoids the extra alert record/packet. */
++      SSL_set_quiet_shutdown(backend->handle, 1);
+       if(SSL_shutdown(backend->handle) == 1) {
+         CURL_TRC_CF(data, cf, "SSL shutdown finished");
+       }
+@@ -2937,7 +2938,6 @@ static int ossl_new_session_cb(SSL *ssl, SSL_SESSION *ssl_sessionid)
    /* The sockindex has been stored as a pointer to an array element */
    if(!cf || !data)
      return 0;
@@ -3586,7 +3696,7 @@ index 9f9c8d1..8844f27 100644
    isproxy = Curl_ssl_cf_is_proxy(cf);
  
    config = Curl_ssl_cf_get_config(cf, data);
-@@ -3437,6 +3434,37 @@ CURLcode Curl_ssl_setup_x509_store(struct Curl_cfilter *cf,
+@@ -3437,6 +3437,37 @@ CURLcode Curl_ssl_setup_x509_store(struct Curl_cfilter *cf,
  }
  #endif /* HAVE_SSL_X509_STORE_SHARE */
  
@@ -3624,7 +3734,7 @@ index 9f9c8d1..8844f27 100644
  static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
                                     struct Curl_easy *data)
  {
-@@ -3521,6 +3549,15 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
+@@ -3521,6 +3552,15 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
      return CURLE_OUT_OF_MEMORY;
    }
  
@@ -3640,7 +3750,7 @@ index 9f9c8d1..8844f27 100644
  #ifdef SSL_MODE_RELEASE_BUFFERS
    SSL_CTX_set_mode(backend->ctx, SSL_MODE_RELEASE_BUFFERS);
  #endif
-@@ -3571,9 +3608,8 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
+@@ -3571,9 +3611,8 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
  
    ctx_options = SSL_OP_ALL;
  
@@ -3652,7 +3762,7 @@ index 9f9c8d1..8844f27 100644
  
  #ifdef SSL_OP_NO_COMPRESSION
    ctx_options |= SSL_OP_NO_COMPRESSION;
-@@ -3621,6 +3657,55 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
+@@ -3621,6 +3660,55 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
      failf(data, "Unrecognized parameter passed via CURLOPT_SSLVERSION");
      return CURLE_SSL_CONNECT_ERROR;
    }
@@ -3708,7 +3818,7 @@ index 9f9c8d1..8844f27 100644
  
    SSL_CTX_set_options(backend->ctx, ctx_options);
  
-@@ -3692,6 +3777,39 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
+@@ -3692,6 +3780,39 @@ static CURLcode ossl_connect_step1(struct Curl_cfilter *cf,
    }
  #endif
  
@@ -3748,7 +3858,7 @@ index 9f9c8d1..8844f27 100644
  #ifdef USE_OPENSSL_SRP
    if(ssl_config->primary.username && Curl_auth_allowed_to_host(data)) {
      char * const ssl_username = ssl_config->primary.username;
-@@ -4817,6 +4935,7 @@ static void ossl_free_multi_ssl_backend_data(
+@@ -4817,6 +4938,7 @@ static void ossl_free_multi_ssl_backend_data(
  #endif /* HAVE_SSL_X509_STORE_SHARE */
  }
  
